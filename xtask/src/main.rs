@@ -1,0 +1,276 @@
+//! Build tooling for pumpkin-os. Run `cargo xtask help`.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus};
+use std::time::{Duration, Instant};
+use std::{env, fs, thread};
+
+use anyhow::{Context, Result, bail};
+
+// Pinned upstreams. Bump deliberately, the syscall survey in docs/ is tied to the Pumpkin rev.
+const PUMPKIN_REPO: &str = "https://github.com/Pumpkin-MC/Pumpkin";
+const PUMPKIN_REV: &str = "07eb55c05eb492e216aeea765f2c6fd432992a6f";
+const LIMINE_REPO: &str = "https://codeberg.org/Limine/Limine";
+const LIMINE_BRANCH: &str = "v11.x-binary";
+const LIMINE_REV: &str = "deba356b4a70ee183ec3214864f0ba2ffe510b8c";
+
+const BUILDER_IMAGE: &str = "docker.io/library/rust:alpine";
+const OVMF_CODE: &str = "/usr/share/edk2/ovmf/OVMF_CODE.fd";
+
+// what qemu's isa-debug-exit turns the kernel's 0x10 into
+const QEMU_SELFTEST_PASS: i32 = 33;
+
+const HELP: &str = "\
+cargo xtask <command> [flags]
+
+commands:
+  build     build the kernel and the bootable ISO (build/pumpkin-os.iso)
+  run       build, then boot the ISO in QEMU
+  test      boot a selftest kernel headless and check it passes
+  pumpkin   build the pinned Pumpkin server as a static musl binary (needs podman)
+
+flags:
+  --release   optimised kernel
+  --uefi      boot QEMU through OVMF instead of SeaBIOS (run, test)
+";
+
+#[derive(Default)]
+struct Flags {
+    release: bool,
+    uefi: bool,
+}
+
+fn main() -> Result<()> {
+    let mut args = env::args().skip(1);
+    let cmd = args.next().unwrap_or_else(|| "help".into());
+    let mut flags = Flags::default();
+    for a in args {
+        match a.as_str() {
+            "--release" => flags.release = true,
+            "--uefi" => flags.uefi = true,
+            other => bail!("unknown flag {other}\n\n{HELP}"),
+        }
+    }
+
+    match cmd.as_str() {
+        "build" => build_iso(&flags, false).map(|_| ()),
+        "run" => run(&flags),
+        "test" => test(&flags),
+        "pumpkin" => build_pumpkin().map(|_| ()),
+        "help" | "-h" | "--help" => {
+            print!("{HELP}");
+            Ok(())
+        }
+        other => bail!("unknown command {other}\n\n{HELP}"),
+    }
+}
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
+}
+
+fn build_dir() -> PathBuf {
+    root().join("build")
+}
+
+fn build_iso(flags: &Flags, selftest: bool) -> Result<PathBuf> {
+    let kernel = build_kernel(flags, selftest)?;
+    let limine = ensure_limine()?;
+
+    let iso_root = build_dir().join("iso_root");
+    if iso_root.exists() {
+        fs::remove_dir_all(&iso_root)?;
+    }
+    let boot = iso_root.join("boot");
+    let limine_dir = boot.join("limine");
+    let efi = iso_root.join("EFI/BOOT");
+    fs::create_dir_all(&limine_dir)?;
+    fs::create_dir_all(&efi)?;
+
+    fs::copy(&kernel, boot.join("kernel"))?;
+    fs::write(limine_dir.join("limine.conf"), LIMINE_CONF)?;
+    for f in ["limine-bios.sys", "limine-bios-cd.bin", "limine-uefi-cd.bin"] {
+        fs::copy(limine.join(f), limine_dir.join(f))?;
+    }
+    fs::copy(limine.join("BOOTX64.EFI"), efi.join("BOOTX64.EFI"))?;
+
+    let name = if selftest { "pumpkin-os-selftest.iso" } else { "pumpkin-os.iso" };
+    let iso = build_dir().join(name);
+    quiet(Command::new("xorriso")
+        .args(["-as", "mkisofs", "-R", "-r", "-J"])
+        .args(["-b", "boot/limine/limine-bios-cd.bin"])
+        .args(["-no-emul-boot", "-boot-load-size", "4", "-boot-info-table"])
+        .args(["-hfsplus", "-apm-block-size", "2048"])
+        .args(["--efi-boot", "boot/limine/limine-uefi-cd.bin"])
+        .args(["-efi-boot-part", "--efi-boot-image", "--protective-msdos-label"])
+        .arg(&iso_root)
+        .arg("-o")
+        .arg(&iso))
+    .context("xorriso failed, is it installed?")?;
+    quiet(Command::new(limine.join("limine")).arg("bios-install").arg(&iso))?;
+
+    println!("built {}", iso.display());
+    Ok(iso)
+}
+
+const LIMINE_CONF: &str = "\
+timeout: 0
+
+/pumpkin-os
+    protocol: limine
+    path: boot():/boot/kernel
+";
+
+fn build_kernel(flags: &Flags, selftest: bool) -> Result<PathBuf> {
+    let mut cmd = cargo();
+    cmd.current_dir(root()).args(["build", "-p", "kernel", "--target", "x86_64-unknown-none"]);
+    if flags.release {
+        cmd.arg("--release");
+    }
+    if selftest {
+        // separate target dir so selftest and normal builds don't keep invalidating each other
+        cmd.args(["--features", "selftest", "--target-dir"]).arg(root().join("target/selftest"));
+    }
+    sh(&mut cmd)?;
+
+    let profile = if flags.release { "release" } else { "debug" };
+    let target = if selftest { root().join("target/selftest") } else { root().join("target") };
+    Ok(target.join("x86_64-unknown-none").join(profile).join("kernel"))
+}
+
+/// Clones Limine at the pinned commit and builds its host side `limine` tool.
+fn ensure_limine() -> Result<PathBuf> {
+    let dir = build_dir().join("limine");
+    ensure_checkout(&dir, LIMINE_REPO, Some(LIMINE_BRANCH), LIMINE_REV)?;
+    if !dir.join("limine").exists() {
+        quiet(Command::new("make").arg("-C").arg(&dir))?;
+    }
+    Ok(dir)
+}
+
+/// Makes `dir` a checkout of `rev`, cloning or fetching only when it isn't already there.
+fn ensure_checkout(dir: &Path, repo: &str, branch: Option<&str>, rev: &str) -> Result<()> {
+    if dir.join(".git").exists() && git_head(dir)? == rev {
+        return Ok(());
+    }
+    if !dir.join(".git").exists() {
+        fs::create_dir_all(dir)?;
+        sh(Command::new("git").arg("-C").arg(dir).args(["init", "-q"]))?;
+        sh(Command::new("git").arg("-C").arg(dir).args(["remote", "add", "origin", repo]))?;
+    }
+    // fetching a bare sha works on github, codeberg wants the branch, so try the sha first
+    let by_sha = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["fetch", "-q", "--depth", "1", "origin", rev])
+        .status()?;
+    if !by_sha.success() {
+        let branch = branch.context("fetch by sha refused and no branch to fall back to")?;
+        sh(Command::new("git").arg("-C").arg(dir).args(["fetch", "-q", "origin", branch]))?;
+    }
+    sh(Command::new("git").arg("-C").arg(dir).args(["checkout", "-q", "--detach", rev]))?;
+    Ok(())
+}
+
+fn git_head(dir: &Path) -> Result<String> {
+    let out = Command::new("git").arg("-C").arg(dir).args(["rev-parse", "HEAD"]).output()?;
+    Ok(String::from_utf8(out.stdout)?.trim().to_string())
+}
+
+fn qemu(iso: &Path, flags: &Flags) -> Result<Command> {
+    let mut cmd = Command::new("qemu-system-x86_64");
+    cmd.args(["-M", "q35", "-m", "2G", "-smp", "4", "-no-reboot"])
+        .arg("-cdrom")
+        .arg(iso)
+        .args(["-serial", "stdio"]);
+    if Path::new("/dev/kvm").exists() {
+        cmd.args(["-enable-kvm", "-cpu", "host"]);
+    }
+    if flags.uefi {
+        if !Path::new(OVMF_CODE).exists() {
+            bail!("--uefi needs OVMF at {OVMF_CODE}");
+        }
+        cmd.arg("-drive").arg(format!("if=pflash,format=raw,readonly=on,file={OVMF_CODE}"));
+    }
+    Ok(cmd)
+}
+
+fn run(flags: &Flags) -> Result<()> {
+    let iso = build_iso(flags, false)?;
+    sh(&mut qemu(&iso, flags)?)
+}
+
+fn test(flags: &Flags) -> Result<()> {
+    let iso = build_iso(flags, true)?;
+    let mut child = qemu(&iso, flags)?
+        .args(["-display", "none"])
+        .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
+        .spawn()?;
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
+        }
+        if Instant::now() > deadline {
+            child.kill()?;
+            bail!("selftest timed out after 60s");
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    match status.code() {
+        Some(QEMU_SELFTEST_PASS) => {
+            println!("selftest passed");
+            Ok(())
+        }
+        other => bail!("selftest failed, qemu exit code {other:?}"),
+    }
+}
+
+/// Builds Pumpkin inside an Alpine container. Alpine is musl native, so the C bits (ring, zstd)
+/// build without a cross toolchain on the host and the result is fully static.
+fn build_pumpkin() -> Result<PathBuf> {
+    let src = build_dir().join("pumpkin");
+    ensure_checkout(&src, PUMPKIN_REPO, None, PUMPKIN_REV)?;
+    let registry = build_dir().join("cargo-home");
+    fs::create_dir_all(&registry)?;
+
+    sh(Command::new("podman")
+        .args(["run", "--rm"])
+        .arg("-v")
+        .arg(format!("{}:/src:Z", src.display()))
+        .arg("-v")
+        .arg(format!("{}:/usr/local/cargo/registry:Z", registry.display()))
+        .args(["-w", "/src", BUILDER_IMAGE, "sh", "-c"])
+        .arg("apk add -q musl-dev cmake make perl clang && cargo build --release --bin pumpkin"))
+    .context("container build failed, is podman installed?")?;
+
+    let out = build_dir().join("bin");
+    fs::create_dir_all(&out)?;
+    let bin = out.join("pumpkin");
+    fs::copy(src.join("target/release/pumpkin"), &bin)?;
+    println!("built {}", bin.display());
+    Ok(bin)
+}
+
+fn cargo() -> Command {
+    Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+}
+
+/// Like `sh`, but only shows the tool's output when it fails.
+fn quiet(cmd: &mut Command) -> Result<()> {
+    let out = cmd.output().with_context(|| format!("couldn't start {cmd:?}"))?;
+    if !out.status.success() {
+        eprint!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        bail!("{cmd:?} failed with {}", out.status);
+    }
+    Ok(())
+}
+
+fn sh(cmd: &mut Command) -> Result<()> {
+    let status: ExitStatus = cmd.status().with_context(|| format!("couldn't start {cmd:?}"))?;
+    if !status.success() {
+        bail!("{cmd:?} failed with {status}");
+    }
+    Ok(())
+}

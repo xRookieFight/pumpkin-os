@@ -14,7 +14,7 @@ Early work. See the roadmap below.
 | Milestone | What | State |
 |---|---|---|
 | M0 | Syscall survey of Pumpkin on the host | in progress |
-| M1 | Boot: Limine, serial, GDT/IDT, paging, heap, timer | todo |
+| M1 | Boot: Limine, serial, GDT/IDT, paging, heap, timer | done |
 | M2 | Userspace: ELF loader, ring 3, scheduler, threads, SMP | todo |
 | M3 | Linux ABI subset driven by the M0 list | todo |
 | M4 | Drivers: PCI, virtio net/blk/input, framebuffer | todo |
@@ -24,6 +24,18 @@ Early work. See the roadmap below.
 | M8 | Image and tooling: ISO, QEMU runner, smoke test | todo |
 
 First target is QEMU with virtio devices. Real hardware drivers come later.
+
+## Building
+
+Needs a stable Rust toolchain, `xorriso`, `make`, a C compiler (for Limine's host tool) and QEMU.
+Building Pumpkin itself needs `podman`.
+
+```
+cargo xtask build      # build/pumpkin-os.iso
+cargo xtask run        # boot it in QEMU (add --uefi for OVMF)
+cargo xtask test       # headless selftest kernel, exits with pass/fail
+cargo xtask pumpkin    # static musl Pumpkin at the pinned commit, build/bin/pumpkin
+```
 
 ## Layout
 
