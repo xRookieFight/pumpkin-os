@@ -59,10 +59,6 @@ pub fn set_init_pid(pid: u32) {
     INIT_PID.store(pid, Ordering::Relaxed);
 }
 
-pub fn init_pid() -> u32 {
-    INIT_PID.load(Ordering::Relaxed)
-}
-
 pub fn user_done(code: i32) {
     if code == 0 {
         kprintln!("selftest: all passed");
