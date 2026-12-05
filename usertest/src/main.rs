@@ -2,6 +2,9 @@
 //! layer through plain Rust std, the same way Pumpkin will. Exits 0 if everything held up.
 
 use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -95,6 +98,72 @@ fn main() {
         let (_guard, res) = pair.1.wait_timeout(guard, Duration::from_millis(20)).unwrap();
         assert!(res.timed_out());
         assert!(start.elapsed() >= Duration::from_millis(20));
+    });
+
+    check("files", || {
+        fs::create_dir_all("/tmp/a/b").unwrap();
+        fs::write("/tmp/a/b/hello.txt", b"hello world").unwrap();
+        assert_eq!(fs::read_to_string("/tmp/a/b/hello.txt").unwrap(), "hello world");
+        assert_eq!(fs::metadata("/tmp/a/b/hello.txt").unwrap().len(), 11);
+
+        let mut f = fs::OpenOptions::new().append(true).open("/tmp/a/b/hello.txt").unwrap();
+        f.write_all(b"!").unwrap();
+        drop(f);
+        let mut f = fs::File::open("/tmp/a/b/hello.txt").unwrap();
+        f.seek(SeekFrom::Start(6)).unwrap();
+        let mut rest = String::new();
+        f.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "world!");
+
+        fs::rename("/tmp/a/b/hello.txt", "/tmp/a/moved.txt").unwrap();
+        assert!(!Path::new("/tmp/a/b/hello.txt").exists());
+        let mut names: Vec<String> =
+            fs::read_dir("/tmp/a").unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        assert_eq!(names, ["b", "moved.txt"]);
+
+        assert!(fs::remove_dir("/tmp/a").is_err(), "removed a non empty dir");
+        fs::remove_dir_all("/tmp/a").unwrap();
+        assert!(!Path::new("/tmp/a").exists());
+    });
+
+    check("cwd and relative paths", || {
+        fs::create_dir("/tmp/work").unwrap();
+        std::env::set_current_dir("/tmp/work").unwrap();
+        fs::write("rel.txt", "x").unwrap();
+        assert!(Path::new("/tmp/work/rel.txt").exists());
+        assert_eq!(std::env::current_dir().unwrap(), Path::new("/tmp/work"));
+        assert!(Path::new("../work/./rel.txt").exists());
+        std::env::set_current_dir("/").unwrap();
+    });
+
+    check("initramfs contents", || {
+        assert_eq!(fs::read_to_string("/etc/hostname").unwrap(), "pumpkin-os\n");
+        assert!(fs::metadata("/sbin/init").unwrap().len() > 100_000);
+        assert_eq!(fs::read_link("/proc/self/exe").unwrap(), Path::new("/sbin/init"));
+    });
+
+    check("devices", || {
+        let mut buf = [1u8; 64];
+        fs::File::open("/dev/zero").unwrap().read_exact(&mut buf).unwrap();
+        assert!(buf.iter().all(|&b| b == 0));
+        fs::File::open("/dev/urandom").unwrap().read_exact(&mut buf).unwrap();
+        assert!(buf.iter().any(|&b| b != 0));
+        fs::write("/dev/null", b"gone").unwrap();
+    });
+
+    check("pipes between threads", || {
+        let (mut r, mut w) = std::io::pipe().unwrap();
+        let writer = std::thread::spawn(move || {
+            for i in 0..100u32 {
+                w.write_all(&i.to_le_bytes()).unwrap();
+            }
+        });
+        let mut all = Vec::new();
+        r.read_to_end(&mut all).unwrap();
+        writer.join().unwrap();
+        assert_eq!(all.len(), 400);
+        assert_eq!(u32::from_le_bytes(all[396..].try_into().unwrap()), 99);
     });
 
     println!("usertest: all passed");

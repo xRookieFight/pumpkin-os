@@ -15,7 +15,9 @@ impl Errno {
     pub const ENOMEM: Self = Self(12);
     pub const EACCES: Self = Self(13);
     pub const EFAULT: Self = Self(14);
+    pub const EBUSY: Self = Self(16);
     pub const EEXIST: Self = Self(17);
+    pub const EXDEV: Self = Self(18);
     pub const ENODEV: Self = Self(19);
     pub const ENOTDIR: Self = Self(20);
     pub const EISDIR: Self = Self(21);
@@ -27,7 +29,9 @@ impl Errno {
     pub const EPIPE: Self = Self(32);
     pub const ERANGE: Self = Self(34);
     pub const ENOSYS: Self = Self(38);
+    pub const ENAMETOOLONG: Self = Self(36);
     pub const ENOTEMPTY: Self = Self(39);
+    pub const ELOOP: Self = Self(40);
     pub const ETIMEDOUT: Self = Self(110);
 }
 

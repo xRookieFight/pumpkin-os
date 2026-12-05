@@ -20,18 +20,24 @@ use x86_64::VirtAddr;
 
 use crate::arch::context::{FpuState, context_switch};
 use crate::arch::{apic, percpu};
+use crate::fs::file::FdTable;
 use crate::linux::signal::SignalState;
 use crate::mm::frame;
 use crate::mm::vm::AddressSpace;
 
-pub use exec::spawn;
+pub use exec::spawn_path;
 
 const KSTACK_PAGES: usize = 16;
 
 pub struct Process {
     pub pid: u32,
     pub name: String,
+    /// Path of the executable, what /proc/self/exe points at.
+    pub exe: String,
     pub vm: Mutex<AddressSpace>,
+    pub files: Mutex<FdTable>,
+    pub cwd: Mutex<String>,
+    umask: AtomicU32,
     pub signals: Mutex<SignalState>,
     exiting: AtomicBool,
     exit_code: AtomicI32,
@@ -39,16 +45,29 @@ pub struct Process {
 }
 
 impl Process {
-    fn new(name: String, vm: AddressSpace) -> Arc<Self> {
+    fn new(name: String, exe: String, vm: AddressSpace, files: FdTable, cwd: String) -> Arc<Self> {
         Arc::new(Self {
             pid: alloc_id(),
             name,
+            exe,
             vm: Mutex::new(vm),
+            files: Mutex::new(files),
+            cwd: Mutex::new(cwd),
+            umask: AtomicU32::new(0o022),
             signals: Mutex::new(SignalState::default()),
             exiting: AtomicBool::new(false),
             exit_code: AtomicI32::new(0),
             live_threads: AtomicUsize::new(0),
         })
+    }
+
+    pub fn umask(&self) -> u32 {
+        self.umask.load(Ordering::Relaxed)
+    }
+
+    /// Returns the previous mask.
+    pub fn set_umask(&self, mask: u32) -> u32 {
+        self.umask.swap(mask, Ordering::Relaxed)
     }
 }
 
@@ -267,6 +286,31 @@ fn wake_locked(s: &mut Scheduler, t: &Arc<Thread>, token: WaitToken, timeout: bo
     true
 }
 
+/// A list of threads waiting for some condition. Waiters re-check their condition after waking,
+/// so spurious wakeups are fine.
+pub struct WaitQueue {
+    waiters: Mutex<Vec<(Arc<Thread>, WaitToken)>>,
+}
+
+impl WaitQueue {
+    pub const fn new() -> Self {
+        Self { waiters: Mutex::new(Vec::new()) }
+    }
+
+    pub fn wait(&self, deadline: Option<u64>) -> Wakeup {
+        let (t, token) = begin_wait();
+        self.waiters.lock().push((t, token));
+        block(token, deadline)
+    }
+
+    pub fn wake_all(&self) {
+        let waiters = core::mem::take(&mut *self.waiters.lock());
+        for (t, token) in waiters {
+            wake(&t, token);
+        }
+    }
+}
+
 /// Blocks for at least `ns` nanoseconds.
 pub fn sleep_ns(ns: u64) {
     sleep_until(apic::monotonic_ns().saturating_add(ns));
@@ -404,6 +448,10 @@ fn reap_thread(t: &Arc<Thread>) {
     if p.live_threads.fetch_sub(1, Ordering::Relaxed) == 1 {
         let code = p.exit_code.load(Ordering::Relaxed);
         kprintln!("process {} ({}) exited with {}", p.pid, p.name, code);
+        // close everything now: whoever holds the other end of a pipe should see EOF right away,
+        // not whenever the last Arc to this process happens to drop
+        let files = core::mem::take(&mut *p.files.lock());
+        drop(files);
         on_process_exit(p, code);
     }
 }

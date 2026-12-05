@@ -6,6 +6,8 @@ use alloc::vec::Vec;
 use super::elf::{Elf, PF_R, PF_W, PF_X};
 use super::{Process, make_ready, new_user_thread};
 use crate::arch::trap::TrapFrame;
+use crate::fs::OpenFile;
+use crate::fs::file::{FdTable, O_RDWR};
 use crate::mm::vm::{AddressSpace, Fault, PROT_EXEC, PROT_READ, PROT_WRITE, STACK_SIZE, STACK_TOP, page_up};
 
 /// Where static-pie binaries get loaded. Same neighbourhood Linux uses.
@@ -29,8 +31,33 @@ const AT_SECURE: u64 = 23;
 const AT_RANDOM: u64 = 25;
 const AT_EXECFN: u64 = 31;
 
+/// Starts the executable at `path` as a new process with the console on fds 0-2.
+/// Returns the pid.
+pub fn spawn_path(path: &str, argv: &[&str], envp: &[&str]) -> Result<u32, &'static str> {
+    let inode = crate::fs::lookup(path).map_err(|_| "no such file")?;
+    let size = inode.metadata().size as usize;
+    let mut image = alloc::vec![0u8; size];
+    let n = inode.read_at(0, &mut image).map_err(|_| "read failed")?;
+    if n != size {
+        return Err("short read");
+    }
+    let mut files = FdTable::default();
+    for _ in 0..3 {
+        files.insert(OpenFile::new(crate::fs::console(), O_RDWR), false).map_err(|_| "fd table")?;
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    spawn(name, path, &image, argv, envp, files)
+}
+
 /// Loads `image` into a new process and queues its main thread. Returns the pid.
-pub fn spawn(name: &str, image: &[u8], argv: &[&str], envp: &[&str]) -> Result<u32, &'static str> {
+fn spawn(
+    name: &str,
+    exe: &str,
+    image: &[u8],
+    argv: &[&str],
+    envp: &[&str],
+    files: FdTable,
+) -> Result<u32, &'static str> {
     let elf = Elf::parse(image)?;
     let base = if elf.is_pie { PIE_BASE } else { 0 };
     let mut vm = AddressSpace::new();
@@ -77,7 +104,7 @@ pub fn spawn(name: &str, image: &[u8], argv: &[&str], envp: &[&str]) -> Result<u
     ];
     let rsp = build_stack(&mut vm, argv, envp, &auxv).map_err(|_| "stack setup failed")?;
 
-    let process = Process::new(String::from(name), vm);
+    let process = Process::new(String::from(name), String::from(exe), vm, files, String::from("/"));
     let pid = process.pid;
     let frame = TrapFrame {
         r15: 0,

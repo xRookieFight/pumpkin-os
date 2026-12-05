@@ -88,12 +88,8 @@ fn build_iso(flags: &Flags, selftest: bool) -> Result<PathBuf> {
     fs::create_dir_all(&efi)?;
 
     fs::copy(&kernel, boot.join("kernel"))?;
-    let mut conf = String::from(LIMINE_CONF);
-    if selftest {
-        fs::copy(build_usertest()?, boot.join("init"))?;
-        conf.push_str("    module_path: boot():/boot/init\n    module_string: init\n");
-    }
-    fs::write(limine_dir.join("limine.conf"), conf)?;
+    fs::write(boot.join("initramfs.cpio"), initramfs(selftest)?)?;
+    fs::write(limine_dir.join("limine.conf"), LIMINE_CONF)?;
     for f in ["limine-bios.sys", "limine-bios-cd.bin", "limine-uefi-cd.bin"] {
         fs::copy(limine.join(f), limine_dir.join(f))?;
     }
@@ -124,7 +120,64 @@ timeout: 0
 /pumpkin-os
     protocol: limine
     path: boot():/boot/kernel
+    module_path: boot():/boot/initramfs.cpio
+    module_string: initramfs
 ";
+
+/// Root filesystem contents. The selftest image boots the usertest program as init.
+fn initramfs(selftest: bool) -> Result<Vec<u8>> {
+    let mut cpio = Cpio::default();
+    cpio.dir("sbin");
+    cpio.dir("bin");
+    cpio.dir("etc");
+    cpio.file("etc/hostname", b"pumpkin-os\n", 0o644);
+    if selftest {
+        cpio.file("sbin/init", &fs::read(build_usertest()?)?, 0o755);
+    }
+    Ok(cpio.finish())
+}
+
+/// Minimal newc cpio writer, enough for the kernel's initramfs reader.
+#[derive(Default)]
+struct Cpio {
+    out: Vec<u8>,
+    ino: u32,
+}
+
+impl Cpio {
+    fn dir(&mut self, path: &str) {
+        self.entry(path, 0o040755, &[]);
+    }
+
+    fn file(&mut self, path: &str, data: &[u8], perm: u32) {
+        self.entry(path, 0o100000 | perm, data);
+    }
+
+    fn entry(&mut self, name: &str, mode: u32, data: &[u8]) {
+        self.ino += 1;
+        let fields = [self.ino, mode, 0, 0, 1, 0, data.len() as u32, 0, 0, 0, 0, name.len() as u32 + 1, 0];
+        self.out.extend_from_slice(b"070701");
+        for f in fields {
+            self.out.extend_from_slice(format!("{f:08X}").as_bytes());
+        }
+        self.out.extend_from_slice(name.as_bytes());
+        self.out.push(0);
+        self.pad();
+        self.out.extend_from_slice(data);
+        self.pad();
+    }
+
+    fn pad(&mut self) {
+        while self.out.len() % 4 != 0 {
+            self.out.push(0);
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.entry("TRAILER!!!", 0, &[]);
+        self.out
+    }
+}
 
 fn build_kernel(flags: &Flags, selftest: bool) -> Result<PathBuf> {
     let mut cmd = cargo();

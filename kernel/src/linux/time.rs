@@ -4,7 +4,7 @@ use super::errno::{Errno, SysResult};
 use super::uaccess;
 use crate::arch::apic;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub struct Timespec {
     pub sec: i64,

@@ -9,6 +9,7 @@ mod log;
 mod arch;
 mod boot;
 mod drivers;
+mod fs;
 mod linux;
 mod mm;
 #[cfg(feature = "selftest")]
@@ -37,16 +38,14 @@ extern "C" fn kmain() -> ! {
     #[cfg(feature = "selftest")]
     selftest::kernel_checks();
 
-    match boot::module(&info, "init") {
-        Some(image) => match task::spawn("init", image, &["/sbin/init"], &["HOME=/", "TERM=linux"]) {
-            Ok(pid) => {
-                #[cfg(feature = "selftest")]
-                selftest::set_init_pid(pid);
-                kprintln!("started init as pid {pid}");
-            }
-            Err(e) => panic!("can't start init: {e}"),
-        },
-        None => kprintln!("no init module, nothing to run"),
+    fs::init(boot::module(&info, "initramfs"));
+    match task::spawn_path("/sbin/init", &["/sbin/init"], &["HOME=/", "TERM=linux", "PATH=/bin:/sbin"]) {
+        Ok(pid) => {
+            #[cfg(feature = "selftest")]
+            selftest::set_init_pid(pid);
+            kprintln!("started init as pid {pid}");
+        }
+        Err(e) => kprintln!("can't start /sbin/init: {e}"),
     }
 
     task::idle_loop();

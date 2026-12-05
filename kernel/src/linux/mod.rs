@@ -2,6 +2,7 @@
 //! Numbers and struct layouts follow arch/x86/entry/syscalls/syscall_64.tbl.
 
 pub mod errno;
+mod fs;
 mod futex;
 mod io;
 mod mem;
@@ -19,13 +20,21 @@ use self::errno::{Errno, SysResult};
 use crate::arch::trap::TrapFrame;
 use crate::task::{self, Thread};
 
+const AT_FDCWD: u64 = -100i64 as u64;
+
 pub fn dispatch(frame: &mut TrapFrame) -> i64 {
     let a = [frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9];
     let nr = frame.rax;
     let r: SysResult = match nr {
         0 => io::read(a[0], a[1], a[2]),
         1 => io::write(a[0], a[1], a[2]),
+        2 => fs::open(a[0], a[1], a[2]),
+        3 => io::close(a[0]),
+        4 => fs::stat(a[0], a[1]),
+        5 => fs::fstat(a[0], a[1]),
+        6 => fs::lstat(a[0], a[1]),
         7 => io::poll(a[0], a[1], a[2]),
+        8 => io::lseek(a[0], a[1], a[2]),
         9 => mem::mmap(a[0], a[1], a[2], a[3], a[4], a[5]),
         10 => mem::mprotect(a[0], a[1], a[2]),
         11 => mem::munmap(a[0], a[1]),
@@ -33,37 +42,82 @@ pub fn dispatch(frame: &mut TrapFrame) -> i64 {
         13 => signal::rt_sigaction(a[0], a[1], a[2], a[3]),
         14 => signal::rt_sigprocmask(a[0], a[1], a[2], a[3]),
         16 => io::ioctl(a[0], a[1], a[2]),
+        17 => io::pread(a[0], a[1], a[2], a[3]),
+        18 => io::pwrite(a[0], a[1], a[2], a[3]),
+        19 => io::readv(a[0], a[1], a[2]),
         20 => io::writev(a[0], a[1], a[2]),
+        21 => fs::access(a[0], a[1]),
+        22 => io::pipe2(a[0], 0),
         24 => {
             task::yield_now();
             Ok(0)
         }
         28 => Ok(0), // madvise: advice taken under consideration
+        32 => io::dup(a[0]),
+        33 => io::dup2(a[0], a[1]),
         35 => time::nanosleep(a[0], a[1]),
         39 => pid(),
         56 => thread::clone(frame, a[0], a[1], a[2], a[3], a[4]),
         60 => task::exit_current((a[0] & 0xff) as i32),
+        62 => thread::kill_self(a[1]), // kill(pid, sig): only ourselves exist so far
         63 => uname(a[0]),
+        72 => io::fcntl(a[0], a[1], a[2]),
+        73 | 74 | 75 => Ok(0), // flock, fsync, fdatasync: nothing is cached behind the fs
+        76 => fs::truncate(a[0], a[1]),
+        77 => fs::ftruncate(a[0], a[1]),
+        79 => fs::getcwd(a[0], a[1]),
+        80 => fs::chdir(a[0]),
+        81 => fs::fchdir(a[0]),
+        82 => fs::rename(a[0], a[1]),
+        83 => fs::mkdir(a[0], a[1]),
+        84 => fs::rmdir(a[0]),
+        85 => fs::creat(a[0], a[1]),
+        87 => fs::unlink(a[0]),
+        88 => fs::symlinkat(a[0], AT_FDCWD, a[1]),
+        89 => fs::readlink(a[0], a[1], a[2]),
+        90..=94 => Ok(0), // chmod, fchmod, chown, fchown, lchown: permissions aren't enforced
+        95 => fs::umask(a[0]),
         96 => gettimeofday(a[0]),
         102 | 104 | 107 | 108 => Ok(0), // getuid, getgid, geteuid, getegid: everyone is root
-        62 => thread::kill_self(a[1]),  // kill(pid, sig): only ourselves exist so far
         110 => Ok(0),                   // getppid: init has no parent worth naming
         131 => signal::sigaltstack(a[0], a[1]),
+        137 => fs::statfs(a[0], a[1]),
+        138 => fs::statfs(0, a[1]),
         158 => arch_prctl(a[0], a[1]),
         186 => Ok(task::current().tid as u64),
         200 => thread::kill_self(a[1]), // tkill(tid, sig)
-        202 => futex::futex(a[0], a[1], a[2], a[3], a[4], a[5]),
         201 => time_(a[0]),
+        202 => futex::futex(a[0], a[1], a[2], a[3], a[4], a[5]),
         204 => sched_getaffinity(a[0], a[1], a[2]),
+        217 => fs::getdents64(a[0], a[1], a[2]),
         218 => set_tid_address(a[0]),
         228 => time::clock_gettime(a[0], a[1]),
         229 => time::clock_getres(a[0], a[1]),
         230 => time::clock_nanosleep(a[0], a[1], a[2], a[3]),
         231 => task::exit_group((a[0] & 0xff) as i32),
         234 => thread::kill_self(a[2]), // tgkill(tgid, tid, sig)
-        273 => Ok(0),                   // set_robust_list: we never need to walk it
+        257 => fs::openat(a[0], a[1], a[2], a[3]),
+        258 => fs::mkdirat(a[0], a[1], a[2]),
+        260 | 268 => Ok(0), // fchownat, fchmodat
+        262 => fs::newfstatat(a[0], a[1], a[2], a[3]),
+        263 => fs::unlinkat(a[0], a[1], a[2]),
+        264 => fs::renameat2(a[0], a[1], a[2], a[3], 0),
+        266 => fs::symlinkat(a[0], a[1], a[2]),
+        267 => fs::readlinkat(a[0], a[1], a[2], a[3]),
+        269 | 439 => fs::faccessat(a[0], a[1], a[2], a[3]),
+        271 => io::ppoll(a[0], a[1], a[2], a[3]),
+        273 => Ok(0), // set_robust_list: we never need to walk it
+        280 => fs::utimensat(a[0], a[1], a[2], a[3]),
+        285 => fs::fallocate(a[0], a[1], a[2], a[3]),
+        292 => io::dup3(a[0], a[1], a[2]),
+        293 => io::pipe2(a[0], a[1]),
+        295 => io::preadv(a[0], a[1], a[2], a[3]),
+        296 => io::pwritev(a[0], a[1], a[2], a[3]),
         302 => prlimit64(a[0], a[1], a[2], a[3]),
+        316 => fs::renameat2(a[0], a[1], a[2], a[3], a[4]),
         318 => getrandom(a[0], a[1], a[2]),
+        // statx: unimplemented on purpose, std and musl fall back to newfstatat quietly
+        332 => Err(Errno::ENOSYS),
         _ => unimplemented(nr),
     };
     match r {
