@@ -8,6 +8,7 @@ mod futex;
 mod io;
 mod mem;
 mod net;
+mod process;
 pub mod signal;
 mod thread;
 pub mod time;
@@ -77,7 +78,11 @@ pub fn dispatch(frame: &mut TrapFrame) -> i64 {
         55 => net::getsockopt(a[0], a[1], a[2], a[3], a[4]),
         56 => thread::clone(frame, a[0], a[1], a[2], a[3], a[4]),
         60 => task::exit_current((a[0] & 0xff) as i32),
-        62 => thread::kill_self(a[1]), // kill(pid, sig): only ourselves exist so far
+        57 => Err(Errno::ENOSYS), // fork: no copy on write, posix_spawn uses vfork instead
+        58 => process::vfork(frame, 0x100 | 0x4000, 0),
+        59 => process::execve(a[0], a[1], a[2]),
+        61 => process::wait4(a[0], a[1], a[2], a[3]),
+        62 => process::kill(a[0], a[1]),
         63 => uname(a[0]),
         72 => io::fcntl(a[0], a[1], a[2]),
         73 | 74 | 75 => Ok(0), // flock, fsync, fdatasync: nothing is cached behind the fs
@@ -97,7 +102,7 @@ pub fn dispatch(frame: &mut TrapFrame) -> i64 {
         95 => fs::umask(a[0]),
         96 => gettimeofday(a[0]),
         102 | 104 | 107 | 108 => Ok(0), // getuid, getgid, geteuid, getegid: everyone is root
-        110 => Ok(0),                   // getppid: init has no parent worth naming
+        110 => process::getppid(),
         131 => signal::sigaltstack(a[0], a[1]),
         137 => fs::statfs(a[0], a[1]),
         138 => fs::fstatfs(a[0], a[1]),

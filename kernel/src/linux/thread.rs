@@ -31,8 +31,10 @@ const KNOWN: u64 = THREAD_FLAGS
 /// x86_64 argument order: flags, stack, parent_tid, child_tid, tls.
 pub fn clone(frame: &TrapFrame, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64) -> SysResult {
     let flags = flags & !0xff; // low byte is the exit signal, meaningless for threads
+    if flags & CLONE_THREAD == 0 {
+        return super::process::vfork(frame, flags, stack);
+    }
     if flags & THREAD_FLAGS != THREAD_FLAGS || flags & !KNOWN != 0 {
-        // new processes come with execve support
         return Err(Errno::ENOSYS);
     }
     let me = task::current();

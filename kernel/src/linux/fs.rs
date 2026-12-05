@@ -12,7 +12,7 @@ use crate::fs::file::{InodeFile, O_ACCMODE, O_APPEND, O_RDONLY};
 use crate::fs::{self, Inode, Kind, Metadata, OpenFile};
 use crate::task::current_process;
 
-const AT_FDCWD: i64 = -100;
+pub(super) const AT_FDCWD: i64 = -100;
 const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const AT_REMOVEDIR: u64 = 0x200;
 const AT_EMPTY_PATH: u64 = 0x1000;
@@ -29,7 +29,7 @@ const O_TMPFILE: u64 = 0o20000000;
 const PATH_MAX: usize = 4096;
 
 /// Resolves `path` relative to `dirfd` into a canonical absolute path.
-fn resolve(dirfd: u64, path: &str, follow: bool) -> Result<String, Errno> {
+pub(super) fn resolve(dirfd: u64, path: &str, follow: bool) -> Result<String, Errno> {
     let base = if path.starts_with('/') {
         String::from("/")
     } else if dirfd as i64 as i32 as i64 == AT_FDCWD {

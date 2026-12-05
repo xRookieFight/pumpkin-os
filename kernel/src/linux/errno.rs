@@ -9,6 +9,8 @@ impl Errno {
     pub const ESRCH: Self = Self(3);
     pub const EINTR: Self = Self(4);
     pub const EIO: Self = Self(5);
+    pub const E2BIG: Self = Self(7);
+    pub const ENOEXEC: Self = Self(8);
     pub const EBADF: Self = Self(9);
     pub const ECHILD: Self = Self(10);
     pub const EAGAIN: Self = Self(11);

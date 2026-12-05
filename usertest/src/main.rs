@@ -11,6 +11,22 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn main() {
+    // the same binary doubles as the child for the process tests
+    match std::env::args().nth(1).as_deref() {
+        Some("child-echo") => {
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).unwrap();
+            print!("{}", line.to_uppercase());
+            std::process::exit(7);
+        }
+        Some("child-spin") => loop {
+            std::hint::spin_loop();
+        },
+        Some("child-sleep") => loop {
+            std::thread::sleep(Duration::from_secs(1));
+        },
+        _ => {}
+    }
     println!("usertest: hello from ring 3");
 
     check("args and env", || {
@@ -258,6 +274,35 @@ fn main() {
             // with real parallelism the cores together get well over the 400 ms of wall time
             let total: u64 = after.iter().zip(&before).map(|(a, b)| a - b).sum();
             assert!(total >= 40 * 3 / 2, "only {total} jiffies of user time across {cores} cores");
+        }
+    });
+
+    check("child processes", || {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("/sbin/init")
+            .arg("child-echo")
+            .current_dir("/tmp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"pumpkin\n").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.stdout, b"PUMPKIN\n");
+        assert_eq!(out.status.code(), Some(7));
+
+        let err = Command::new("/no/such/program").spawn().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+
+        // one asleep in the kernel, one busy in ring 3 on some other core
+        for mode in ["child-sleep", "child-spin"] {
+            let mut child = Command::new("/sbin/init").arg(mode).spawn().unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(child.try_wait().unwrap().is_none());
+            child.kill().unwrap();
+            let status = child.wait().unwrap();
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(status.signal(), Some(9), "{mode}");
         }
     });
 

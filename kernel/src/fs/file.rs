@@ -236,6 +236,15 @@ impl FdTable {
         self.slots.get(fd).and_then(|s| s.as_ref()).map(|s| s.cloexec).ok_or(Errno::EBADF)
     }
 
+    /// What execve does to the table: every close on exec fd goes.
+    pub fn close_on_exec(&mut self) {
+        for slot in &mut self.slots {
+            if slot.as_ref().is_some_and(|s| s.cloexec) {
+                *slot = None;
+            }
+        }
+    }
+
     pub fn set_cloexec(&mut self, fd: usize, on: bool) -> Result<(), Errno> {
         let slot = self.slots.get_mut(fd).and_then(|s| s.as_mut()).ok_or(Errno::EBADF)?;
         slot.cloexec = on;

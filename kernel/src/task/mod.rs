@@ -8,7 +8,7 @@
 mod elf;
 mod exec;
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -27,7 +27,7 @@ use crate::linux::signal::SignalState;
 use crate::mm::frame;
 use crate::mm::vm::AddressSpace;
 
-pub use exec::spawn_path;
+pub use exec::{load as load_image, spawn_path};
 
 const KSTACK_PAGES: usize = 16;
 
@@ -36,7 +36,8 @@ pub struct Process {
     pub name: String,
     /// Path of the executable, what /proc/self/exe points at.
     pub exe: String,
-    pub vm: Mutex<AddressSpace>,
+    /// Shared with the parent between a vfork style clone and the child's execve.
+    pub vm: Arc<Mutex<AddressSpace>>,
     pub files: Mutex<FdTable>,
     pub cwd: Mutex<String>,
     umask: AtomicU32,
@@ -46,24 +47,118 @@ pub struct Process {
     live_threads: AtomicUsize,
     /// Every thread ever started in this process, so exit_group can find the blocked ones.
     threads: Mutex<Vec<Weak<Thread>>>,
+    parent: Option<Weak<Process>>,
+    /// Children we haven't waited for yet, zombies included.
+    children: Mutex<Vec<Arc<Process>>>,
+    /// Done running, the exit status is waiting for wait4.
+    zombie: AtomicBool,
+    /// The signal that killed it, 0 for a normal exit.
+    signal: AtomicI32,
+    /// Lets a vfork parent go: set once the child has called execve or exited.
+    vfork_done: AtomicBool,
+    /// This process object was replaced by execve, so its end isn't the pid's end.
+    execed: AtomicBool,
+}
+
+/// Every live process by pid, for kill and friends.
+static PROCESSES: Mutex<BTreeMap<u32, Weak<Process>>> = Mutex::new(BTreeMap::new());
+/// Woken whenever a process exits or execs: wait4 callers and vfork parents sleep here.
+static CHILD_EVENTS: WaitQueue = WaitQueue::new();
+
+pub fn find_process(pid: u32) -> Option<Arc<Process>> {
+    let found = PROCESSES.lock().get(&pid).and_then(Weak::upgrade);
+    found.filter(|p| !p.zombie.load(Ordering::Relaxed))
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let mut table = PROCESSES.lock();
+        // execve reuses the pid, so only clear the slot if it's still ours
+        if table.get(&self.pid).is_some_and(|w| core::ptr::eq(w.as_ptr(), self)) {
+            table.remove(&self.pid);
+        }
+    }
 }
 
 impl Process {
-    fn new(name: String, exe: String, vm: AddressSpace, files: FdTable, cwd: String) -> Arc<Self> {
-        Arc::new(Self {
-            pid: alloc_id(),
+    /// A new process, registered in the pid table and in its parent's children. `pid` is only
+    /// given by execve, which keeps the old one.
+    fn new(
+        name: String,
+        exe: String,
+        vm: Arc<Mutex<AddressSpace>>,
+        files: FdTable,
+        cwd: String,
+        parent: Option<&Arc<Process>>,
+        pid: Option<u32>,
+    ) -> Arc<Self> {
+        let p = Arc::new(Self {
+            pid: pid.unwrap_or_else(alloc_id),
             name,
             exe,
-            vm: Mutex::new(vm),
+            vm,
             files: Mutex::new(files),
             cwd: Mutex::new(cwd),
-            umask: AtomicU32::new(0o022),
+            umask: AtomicU32::new(parent.map_or(0o022, |p| p.umask())),
             signals: Mutex::new(SignalState::default()),
             exiting: AtomicBool::new(false),
             exit_code: AtomicI32::new(0),
             live_threads: AtomicUsize::new(0),
             threads: Mutex::new(Vec::new()),
-        })
+            parent: parent.map(Arc::downgrade),
+            children: Mutex::new(Vec::new()),
+            zombie: AtomicBool::new(false),
+            signal: AtomicI32::new(0),
+            vfork_done: AtomicBool::new(false),
+            execed: AtomicBool::new(false),
+        });
+        {
+            let mut table = PROCESSES.lock();
+            table.retain(|_, w| w.strong_count() > 0);
+            table.insert(p.pid, Arc::downgrade(&p));
+        }
+        if let Some(parent) = parent {
+            parent.children.lock().push(p.clone());
+        }
+        p
+    }
+
+    pub fn parent_pid(&self) -> u32 {
+        self.parent.as_ref().and_then(Weak::upgrade).map_or(0, |p| p.pid)
+    }
+
+    /// The child half of vfork: same address space, a copy of the fd table.
+    pub fn vfork_child(self: &Arc<Self>) -> Arc<Self> {
+        let files = self.files.lock().clone();
+        let cwd = self.cwd.lock().clone();
+        Process::new(self.name.clone(), self.exe.clone(), self.vm.clone(), files, cwd, Some(self), None)
+    }
+
+    pub fn thread_count(&self) -> usize {
+        self.live_threads.load(Ordering::Relaxed)
+    }
+
+    pub fn vfork_done(&self) -> bool {
+        self.vfork_done.load(Ordering::Relaxed)
+    }
+
+    /// Linux wait status: the exit code in bits 8-15, or the killing signal in the low bits.
+    pub fn wait_status(&self) -> i32 {
+        match self.signal.load(Ordering::Relaxed) {
+            0 => (self.exit_code.load(Ordering::Relaxed) & 0xff) << 8,
+            sig => sig & 0x7f,
+        }
+    }
+
+    /// Takes a finished child matching `pid` (-1 for any) off our list. Err(()) when no child
+    /// matches at all, Ok(None) when the matching ones are all still running.
+    pub fn reap_child(&self, pid: i32) -> Result<Option<Arc<Process>>, ()> {
+        let mut kids = self.children.lock();
+        let matches = |c: &Arc<Process>| pid == -1 || c.pid as i32 == pid;
+        if let Some(i) = kids.iter().position(|c| matches(c) && c.zombie.load(Ordering::Relaxed)) {
+            return Ok(Some(kids.remove(i)));
+        }
+        if kids.iter().any(matches) { Ok(None) } else { Err(()) }
     }
 
     pub fn umask(&self) -> u32 {
@@ -487,34 +582,38 @@ pub fn exit_group(code: i32) -> ! {
     if let Some(p) = current_process() {
         p.exit_code.store(code, Ordering::Relaxed);
         p.exiting.store(true, Ordering::Relaxed);
-        // we hold the kernel lock, so every sibling is queued, asleep somewhere, or out in ring 3
-        // on another core. The ones off core come back in through on_kernel_entry within a tick
-        // and die there. The rest come off the scheduler now; whatever their kernel stacks still
-        // reference leaks, the process is going away regardless. Reaping happens after SCHED is
-        // released since the last reap closes files, and closing a socket wakes waiters.
         let me = current();
-        let siblings: Vec<Arc<Thread>> = p
-            .threads
-            .lock()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .filter(|t| !Arc::ptr_eq(t, &me) && matches!(t.state(), State::Ready | State::Blocked))
-            .collect();
-        {
-            let mut s = SCHED.lock();
-            s.ready.retain(|t| t.process.as_ref().is_none_or(|tp| !Arc::ptr_eq(tp, &p)));
-            s.sleepers.retain(|(_, t, _)| t.process.as_ref().is_none_or(|tp| !Arc::ptr_eq(tp, &p)));
-            for t in &siblings {
-                t.set_state(State::Dead);
-                s.dead.push(t.clone());
-            }
-        }
-        drop(me);
-        for t in &siblings {
-            reap_thread(t);
-        }
+        cull_threads(&p, Some(&me));
     }
     exit_current(code);
+}
+
+/// Takes every thread of `p` but `spare` off the scheduler and reaps it. We hold the kernel
+/// lock, so each one is queued, asleep somewhere, or out in ring 3 on another core. The ones
+/// off core come back in through on_kernel_entry within a tick and die there. Whatever the
+/// culled ones' kernel stacks still reference leaks, the process is going away regardless.
+/// Reaping happens after SCHED is released since the last reap closes files, and closing a
+/// socket wakes waiters.
+fn cull_threads(p: &Arc<Process>, spare: Option<&Arc<Thread>>) {
+    let victims: Vec<Arc<Thread>> = p
+        .threads
+        .lock()
+        .iter()
+        .filter_map(Weak::upgrade)
+        .filter(|t| spare.is_none_or(|s| !Arc::ptr_eq(t, s)) && matches!(t.state(), State::Ready | State::Blocked))
+        .collect();
+    {
+        let mut s = SCHED.lock();
+        s.ready.retain(|t| t.process.as_ref().is_none_or(|tp| !Arc::ptr_eq(tp, p)));
+        s.sleepers.retain(|(_, t, _)| t.process.as_ref().is_none_or(|tp| !Arc::ptr_eq(tp, p)));
+        for t in &victims {
+            t.set_state(State::Dead);
+            s.dead.push(t.clone());
+        }
+    }
+    for t in &victims {
+        reap_thread(t);
+    }
 }
 
 /// Bookkeeping for a thread that's done, whether it exited itself or was culled.
@@ -522,7 +621,9 @@ fn reap_thread(t: &Arc<Thread>) {
     let Some(p) = &t.process else { return };
     if p.live_threads.fetch_sub(1, Ordering::Relaxed) == 1 {
         let code = p.exit_code.load(Ordering::Relaxed);
-        kprintln!("process {} ({}) exited with {}", p.pid, p.name, code);
+        if !p.execed.load(Ordering::Relaxed) {
+            kprintln!("process {} ({}) exited with {}", p.pid, p.name, code);
+        }
         // close everything now: whoever holds the other end of a pipe should see EOF right away,
         // not whenever the last Arc to this process happens to drop
         let files = core::mem::take(&mut *p.files.lock());
@@ -532,6 +633,11 @@ fn reap_thread(t: &Arc<Thread>) {
 }
 
 fn on_process_exit(p: &Process, code: i32) {
+    p.vfork_done.store(true, Ordering::Relaxed);
+    if p.execed.load(Ordering::Relaxed) {
+        // the pid lives on in the new image, which already told the vfork parent
+        return;
+    }
     if p.pid == 1 {
         // init is the server; when it stops there's nothing left to do but leave the disk clean
         crate::fs::shutdown();
@@ -540,5 +646,55 @@ fn on_process_exit(p: &Process, code: i32) {
         kprintln!("init is gone, powering off");
         crate::drivers::acpi::power_off();
     }
-    let _ = (p, code);
+    #[cfg(not(feature = "selftest"))]
+    let _ = code;
+    p.zombie.store(true, Ordering::Relaxed);
+    CHILD_EVENTS.wake_all();
+}
+
+/// Sleeps until some process exits or execs. Callers re-check whatever they wait for.
+pub fn wait_child_event() {
+    CHILD_EVENTS.wait(None);
+}
+
+/// Swaps the calling process for a new image: same pid, parent, cwd and fds minus close on
+/// exec ones, fresh address space. The calling thread ends here.
+pub fn exec_replace(vm: AddressSpace, frame: &crate::arch::trap::TrapFrame, exe: &str) -> ! {
+    let me = current();
+    let old = me.process.clone().expect("execve from a kernel thread");
+    let mut files = core::mem::take(&mut *old.files.lock());
+    files.close_on_exec();
+    let parent = old.parent.as_ref().and_then(Weak::upgrade);
+    let name = exe.rsplit('/').next().unwrap_or(exe);
+    let cwd = old.cwd.lock().clone();
+    let new = Process::new(
+        String::from(name),
+        String::from(exe),
+        Arc::new(Mutex::new(vm)),
+        files,
+        cwd,
+        parent.as_ref(),
+        Some(old.pid),
+    );
+    new.umask.store(old.umask(), Ordering::Relaxed);
+    if let Some(parent) = &parent {
+        parent.children.lock().retain(|c| !Arc::ptr_eq(c, &old));
+    }
+    old.execed.store(true, Ordering::Relaxed);
+    old.vfork_done.store(true, Ordering::Relaxed);
+    CHILD_EVENTS.wake_all();
+    me.clear_child_tid.store(0, Ordering::Relaxed);
+    make_ready(new_user_thread(new, frame, 0));
+    drop((me, old, parent));
+    exit_current(0);
+}
+
+/// kill() from another process: the target dies as if by the default action of `sig`.
+pub fn kill_process(p: &Arc<Process>, sig: i32) {
+    if p.exiting.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    p.signal.store(sig, Ordering::Relaxed);
+    p.exit_code.store(128 + sig, Ordering::Relaxed);
+    cull_threads(p, None);
 }

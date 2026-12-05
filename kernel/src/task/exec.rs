@@ -1,7 +1,10 @@
 //! Building a fresh process from an ELF image: segments, stack, auxv.
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+
+use spin::Mutex;
 
 use super::elf::{Elf, PF_R, PF_W, PF_X};
 use super::{Process, make_ready, new_user_thread};
@@ -40,7 +43,19 @@ pub fn spawn_path(path: &str, cwd: &str, argv: &[&str], envp: &[&str]) -> Result
         files.insert(OpenFile::new(crate::fs::console(), O_RDWR), false).map_err(|_| "fd table")?;
     }
     let name = path.rsplit('/').next().unwrap_or(path);
-    spawn(name, path, cwd, &*inode, argv, envp, files)
+    let (vm, frame) = load(&*inode, argv, envp)?;
+    let process = Process::new(
+        String::from(name),
+        String::from(path),
+        Arc::new(Mutex::new(vm)),
+        files,
+        String::from(cwd),
+        None,
+        None,
+    );
+    let pid = process.pid;
+    make_ready(new_user_thread(process, &frame, 0));
+    Ok(pid)
 }
 
 /// Reads exactly `buf.len()` bytes at `off`.
@@ -56,18 +71,10 @@ fn read_exact(inode: &dyn Inode, mut off: u64, mut buf: &mut [u8]) -> Result<(),
     Ok(())
 }
 
-/// Loads the executable in `image` into a new process and queues its main thread. Segments are
-/// streamed from the file, the kernel heap is far too small to hold a whole Pumpkin binary.
-/// Returns the pid.
-fn spawn(
-    name: &str,
-    exe: &str,
-    cwd: &str,
-    image: &dyn Inode,
-    argv: &[&str],
-    envp: &[&str],
-    files: FdTable,
-) -> Result<u32, &'static str> {
+/// Builds an address space holding the executable in `image`, plus the register state its
+/// main thread starts with. Segments are streamed from the file, the kernel heap is far too
+/// small to hold a whole Pumpkin binary.
+pub fn load(image: &dyn Inode, argv: &[&str], envp: &[&str]) -> Result<(AddressSpace, TrapFrame), &'static str> {
     let mut head = alloc::vec![0u8; 64];
     read_exact(image, 0, &mut head).map_err(|_| "not an ELF file")?;
     let need = Elf::header_len(&head).filter(|&n| n <= 64 * 1024).ok_or("program headers out of bounds")?;
@@ -128,8 +135,6 @@ fn spawn(
     ];
     let rsp = build_stack(&mut vm, argv, envp, &auxv).map_err(|_| "stack setup failed")?;
 
-    let process = Process::new(String::from(name), String::from(exe), vm, files, String::from(cwd));
-    let pid = process.pid;
     let frame = TrapFrame {
         r15: 0,
         r14: 0,
@@ -154,8 +159,7 @@ fn spawn(
         rsp,
         ss: 0x1b,
     };
-    make_ready(new_user_thread(process, &frame, 0));
-    Ok(pid)
+    Ok((vm, frame))
 }
 
 /// Lays out the initial stack the way the SysV ABI wants it:
