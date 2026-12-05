@@ -8,7 +8,7 @@ use limine::memory_map::Entry;
 use limine::request::{
     BootloaderInfoRequest, DateAtBootRequest, ExecutableCmdlineRequest, FramebufferRequest,
     HhdmRequest, MemoryMapRequest, ModuleRequest, RequestsEndMarker, RequestsStartMarker,
-    StackSizeRequest,
+    RsdpRequest, StackSizeRequest,
 };
 
 #[used]
@@ -48,6 +48,10 @@ static DATE: DateAtBootRequest = DateAtBootRequest::new();
 static CMDLINE: ExecutableCmdlineRequest = ExecutableCmdlineRequest::new();
 
 #[used]
+#[unsafe(link_section = ".limine_requests")]
+static RSDP: RsdpRequest = RsdpRequest::new();
+
+#[used]
 #[unsafe(link_section = ".limine_requests_start")]
 static _START: RequestsStartMarker = RequestsStartMarker::new();
 
@@ -74,6 +78,7 @@ pub struct BootInfo {
     pub boot_time: Duration,
     /// Kernel command line from limine.conf, `key=value` words.
     pub cmdline: &'static str,
+    pub rsdp: Option<u64>,
 }
 
 impl BootInfo {
@@ -110,5 +115,6 @@ pub fn info() -> BootInfo {
         modules: MODULES.get_response().map_or(&[], |r| r.modules()),
         boot_time: DATE.get_response().map_or(Duration::ZERO, |r| r.timestamp()),
         cmdline: CMDLINE.get_response().and_then(|r| r.cmdline().to_str().ok()).unwrap_or(""),
+        rsdp: RSDP.get_response().map(|r| r.address() as u64),
     }
 }

@@ -38,6 +38,7 @@ extern "C" fn kmain() -> ! {
 
     #[cfg(feature = "selftest")]
     selftest::kernel_checks();
+    drivers::acpi::init(info.rsdp);
 
     fs::init(boot::module(&info, "initramfs"));
     net::init(net::Settings::load(&info));

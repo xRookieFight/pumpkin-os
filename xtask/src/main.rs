@@ -488,7 +488,7 @@ fn smoke(flags: &Flags) -> Result<()> {
             if line.contains("Server is now running") {
                 let _ = tx.send("running");
             }
-            if line.contains("safe to power off") {
+            if line.contains("init is gone") {
                 let _ = tx.send("stopped");
             }
         }
@@ -514,9 +514,19 @@ fn smoke(flags: &Flags) -> Result<()> {
         console.flush()?;
         wait_for("stopped", 60)
     })();
-    child.kill()?;
+    // the guest powers itself off after init exits; give ACPI a moment before pulling the plug
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait()?.is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(100));
+    }
+    let powered_off = child.try_wait()?.is_some();
+    let _ = child.kill();
     child.wait()?;
     result?;
+    if !powered_off {
+        bail!("the guest didn't power off after the server stopped");
+    }
+    println!("xtask: guest powered itself off");
     check_world_saved(&disk)?;
     println!("smoke test passed");
     Ok(())

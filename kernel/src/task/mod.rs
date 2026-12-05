@@ -489,11 +489,10 @@ fn on_process_exit(p: &Process, code: i32) {
     if p.pid == 1 {
         // init is the server; when it stops there's nothing left to do but leave the disk clean
         crate::fs::shutdown();
-        kprintln!("init is gone, safe to power off");
-    }
-    #[cfg(feature = "selftest")]
-    if p.pid == crate::selftest::init_pid() {
+        #[cfg(feature = "selftest")]
         crate::selftest::user_done(code);
+        kprintln!("init is gone, powering off");
+        crate::drivers::acpi::power_off();
     }
     let _ = (p, code);
 }

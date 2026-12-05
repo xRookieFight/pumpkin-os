@@ -103,6 +103,7 @@ pub fn dispatch(frame: &mut TrapFrame) -> i64 {
         138 => fs::fstatfs(a[0], a[1]),
         157 => prctl(a[0], a[1]),
         158 => arch_prctl(a[0], a[1]),
+        169 => reboot(a[0], a[1], a[2]),
         186 => Ok(task::current().tid as u64),
         200 => thread::kill_self(a[1]), // tkill(tid, sig)
         201 => time_(a[0]),
@@ -201,6 +202,28 @@ fn arch_prctl(code: u64, addr: u64) -> SysResult {
             Ok(0)
         }
         _ => Err(Errno::EINVAL),
+    }
+}
+
+fn reboot(magic1: u64, magic2: u64, cmd: u64) -> SysResult {
+    const MAGIC1: u64 = 0xfee1_dead;
+    const RESTART: u64 = 0x0123_4567;
+    const HALT: u64 = 0xcdef_0123;
+    const POWER_OFF: u64 = 0x4321_fedc;
+    if magic1 != MAGIC1 || ![672274793, 85072278, 369367448, 537993216].contains(&magic2) {
+        return Err(Errno::EINVAL);
+    }
+    match cmd {
+        RESTART => {
+            crate::fs::shutdown();
+            crate::drivers::acpi::reboot()
+        }
+        HALT | POWER_OFF => {
+            crate::fs::shutdown();
+            crate::drivers::acpi::power_off()
+        }
+        // CAD on/off and friends
+        _ => Ok(0),
     }
 }
 

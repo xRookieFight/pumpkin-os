@@ -1,3 +1,4 @@
+pub mod acpi;
 pub mod fb;
 pub mod kbd;
 pub mod pci;
