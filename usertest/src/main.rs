@@ -145,6 +145,13 @@ fn main() {
         assert_eq!(fs::read_link("/proc/self/exe").unwrap(), Path::new("/sbin/init"));
     });
 
+    check("procfs", || {
+        let mem = fs::read_to_string("/proc/meminfo").unwrap();
+        assert!(mem.starts_with("MemTotal:"), "{mem}");
+        assert!(fs::read_to_string("/proc/cpuinfo").unwrap().contains("model name"));
+        assert!(fs::read_to_string("/etc/os-release").unwrap().contains("ID=pumpkin-os"));
+    });
+
     check("devices", || {
         let mut buf = [1u8; 64];
         fs::File::open("/dev/zero").unwrap().read_exact(&mut buf).unwrap();

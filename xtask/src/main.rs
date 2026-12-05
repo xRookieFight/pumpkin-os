@@ -133,11 +133,20 @@ fn initramfs(selftest: bool) -> Result<Vec<u8>> {
     cpio.dir("bin");
     cpio.dir("etc");
     cpio.file("etc/hostname", b"pumpkin-os\n", 0o644);
+    cpio.file("etc/os-release", OS_RELEASE.as_bytes(), 0o644);
     if selftest {
         cpio.file("sbin/init", &fs::read(build_usertest()?)?, 0o755);
     }
     Ok(cpio.finish())
 }
+
+const OS_RELEASE: &str = concat!(
+    "NAME=\"pumpkin-os\"\nID=pumpkin-os\nPRETTY_NAME=\"pumpkin-os ",
+    env!("CARGO_PKG_VERSION"),
+    "\"\nVERSION_ID=",
+    env!("CARGO_PKG_VERSION"),
+    "\n"
+);
 
 /// Minimal newc cpio writer, enough for the kernel's initramfs reader.
 #[derive(Default)]

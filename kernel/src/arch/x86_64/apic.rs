@@ -107,6 +107,10 @@ pub fn monotonic_ns() -> u64 {
     (delta * 1_000_000 / TSC_PER_MS.load(Ordering::Relaxed) as u128) as u64
 }
 
+pub fn tsc_mhz() -> u64 {
+    TSC_PER_MS.load(Ordering::Relaxed) / 1000
+}
+
 fn rdtsc() -> u64 {
     unsafe { core::arch::x86_64::_rdtsc() }
 }

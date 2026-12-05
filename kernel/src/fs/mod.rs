@@ -5,6 +5,7 @@ pub mod cpio;
 mod devfs;
 pub mod file;
 pub mod pipe;
+mod procfs;
 mod tmpfs;
 
 use alloc::string::String;
@@ -139,7 +140,8 @@ pub fn init(initramfs: Option<&[u8]>) {
     let root: Arc<dyn Inode> = tmpfs::new_root();
     ROOT.call_once(|| root.clone());
     root.link("dev", devfs::new()).unwrap();
-    for dir in ["tmp", "proc", "data"] {
+    root.link("proc", procfs::new()).unwrap();
+    for dir in ["tmp", "data"] {
         root.create(dir, Kind::Dir, 0o755).unwrap();
     }
     if let Some(image) = initramfs {
