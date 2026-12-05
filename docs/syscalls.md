@@ -72,4 +72,4 @@ Notes:
 
 * futex and sched_yield dominate. They come from tokio and rayon worker threads parking.
 * restart_syscall and rt_sigreturn only show up because strace interrupts the process; signals are never delivered on pumpkin-os.
-* The notify crate (plugin hot reload) wants inotify. It's missing, so plugin reloading on file change is off; nothing else depends on it.
+* The notify crate (plugin hot reload) wants inotify. pumpkin-os has it: create, delete, modify, close_write and move events, raised by the syscalls that change the tree and by writes through open files. Watches are by path, not recursive, the same as on Linux.

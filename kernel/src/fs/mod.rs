@@ -4,6 +4,7 @@
 pub mod cpio;
 mod devfs;
 mod fat;
+pub mod notify;
 pub mod file;
 pub mod pipe;
 mod procfs;

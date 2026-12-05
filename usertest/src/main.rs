@@ -306,6 +306,60 @@ fn main() {
         }
     });
 
+    check("inotify", || {
+        use std::ffi::CString;
+        use std::os::fd::FromRawFd;
+        fs::create_dir_all("/tmp/watched").unwrap();
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(fd >= 0);
+        let mut ino = unsafe { fs::File::from_raw_fd(fd) };
+        let dir = CString::new("/tmp/watched").unwrap();
+        let mask = libc::IN_CREATE | libc::IN_DELETE | libc::IN_MODIFY | libc::IN_CLOSE_WRITE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO;
+        let wd = unsafe { libc::inotify_add_watch(fd, dir.as_ptr(), mask) };
+        assert!(wd > 0);
+        let mut buf = [0u8; 4096];
+        assert!(ino.read(&mut buf).is_err(), "events before anything happened");
+
+        fs::write("/tmp/watched/a.toml", b"x = 1").unwrap();
+        fs::rename("/tmp/watched/a.toml", "/tmp/watched/b.toml").unwrap();
+        fs::create_dir("/tmp/watched/sub").unwrap();
+        fs::remove_file("/tmp/watched/b.toml").unwrap();
+
+        let n = ino.read(&mut buf).unwrap();
+        let mut seen = Vec::new();
+        let mut off = 0;
+        while off < n {
+            let e = &buf[off..];
+            let ewd = i32::from_le_bytes(e[0..4].try_into().unwrap());
+            let m = u32::from_le_bytes(e[4..8].try_into().unwrap());
+            let cookie = u32::from_le_bytes(e[8..12].try_into().unwrap());
+            let len = u32::from_le_bytes(e[12..16].try_into().unwrap()) as usize;
+            let name = String::from_utf8_lossy(&e[16..16 + len]).trim_end_matches('\0').to_string();
+            assert_eq!(ewd, wd);
+            seen.push((m, name, cookie));
+            off += 16 + len;
+        }
+        let kinds: Vec<(u32, &str)> = seen.iter().map(|(m, n, _)| (*m, n.as_str())).collect();
+        assert_eq!(
+            kinds,
+            [
+                (libc::IN_CREATE, "a.toml"),
+                (libc::IN_MODIFY, "a.toml"),
+                (libc::IN_CLOSE_WRITE, "a.toml"),
+                (libc::IN_MOVED_FROM, "a.toml"),
+                (libc::IN_MOVED_TO, "b.toml"),
+                (libc::IN_CREATE | libc::IN_ISDIR, "sub"),
+                (libc::IN_DELETE, "b.toml"),
+            ]
+        );
+        assert!(seen[3].2 != 0 && seen[3].2 == seen[4].2, "move halves need one cookie");
+        assert_eq!(unsafe { libc::inotify_rm_watch(fd, wd) }, 0);
+        fs::write("/tmp/watched/c", b"").unwrap();
+        let n = ino.read(&mut buf).unwrap();
+        assert_eq!(n, 16, "only IN_IGNORED after rm_watch");
+        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), libc::IN_IGNORED);
+    });
+
     check("pipes between threads", || {
         let (mut r, mut w) = std::io::pipe().unwrap();
         let writer = std::thread::spawn(move || {

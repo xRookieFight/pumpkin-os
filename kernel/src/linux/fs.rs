@@ -8,7 +8,7 @@ use super::errno::{Errno, SysResult};
 use super::io::file;
 use super::time::Timespec;
 use super::uaccess;
-use crate::fs::file::{InodeFile, O_ACCMODE, O_APPEND, O_RDONLY};
+use crate::fs::file::{InodeFile, O_ACCMODE, O_APPEND, O_NONBLOCK, O_RDONLY};
 use crate::fs::{self, Inode, Kind, Metadata, OpenFile};
 use crate::task::current_process;
 
@@ -61,7 +61,9 @@ pub fn openat(dirfd: u64, path: u64, flags: u64, mode: u64) -> SysResult {
         Ok(n) => n,
         Err(Errno::ENOENT) if flags & O_CREAT != 0 => {
             let (parent, name) = fs::parent_of(&abs)?;
-            parent.create(&name, Kind::File, (mode as u32 & 0o7777) & !umask)?
+            let node = parent.create(&name, Kind::File, (mode as u32 & 0o7777) & !umask)?;
+            fs::notify::event(&abs, fs::notify::IN_CREATE, false);
+            node
         }
         Err(e) => return Err(e),
     };
@@ -242,6 +244,7 @@ pub fn mkdirat(dirfd: u64, path: u64, mode: u64) -> SysResult {
     let (parent, name) = fs::parent_of(&abs)?;
     let umask = current_process().ok_or(Errno::ESRCH)?.umask();
     parent.create(&name, Kind::Dir, (mode as u32 & 0o7777) & !umask)?;
+    fs::notify::event(&abs, fs::notify::IN_CREATE, true);
     Ok(0)
 }
 
@@ -261,6 +264,7 @@ pub fn unlinkat(dirfd: u64, path: u64, flags: u64) -> SysResult {
     }
     let (parent, name) = fs::parent_of(&abs)?;
     parent.unlink(&name)?;
+    fs::notify::event(&abs, fs::notify::IN_DELETE, want_dir);
     Ok(0)
 }
 
@@ -296,8 +300,10 @@ pub fn renameat2(olddir: u64, old: u64, newdir: u64, new: u64, flags: u64) -> Sy
             _ => {}
         }
     }
+    let is_dir = node.kind() == Kind::Dir;
     drop(node);
     src_parent.rename(&src_name, &dst_parent, &dst_name)?;
+    fs::notify::moved(&from, &to, is_dir);
     Ok(0)
 }
 
@@ -424,5 +430,41 @@ pub fn utimensat(dirfd: u64, path: u64, times: u64, flags: u64) -> SysResult {
     if let Some(t) = mtime {
         node.set_mtime(t);
     }
+    Ok(0)
+}
+
+const IN_NONBLOCK: u64 = 0o4000;
+const IN_CLOEXEC: u64 = 0o2000000;
+const IN_ONLYDIR: u32 = 0x0100_0000;
+const IN_DONT_FOLLOW: u32 = 0x0200_0000;
+const IN_MASK_ADD: u32 = 0x2000_0000;
+
+pub fn inotify_init1(flags: u64) -> SysResult {
+    if flags & !(IN_NONBLOCK | IN_CLOEXEC) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let f: Arc<dyn fs::File> = Arc::new(fs::notify::Inotify::new());
+    install(OpenFile::new(f, O_RDONLY | (flags as u32 & O_NONBLOCK)), flags & IN_CLOEXEC != 0)
+}
+
+pub fn inotify_add_watch(fd: u64, path: u64, mask: u64) -> SysResult {
+    let mask = mask as u32;
+    let f = super::io::file(fd)?;
+    let ino = f.file.as_inotify().ok_or(Errno::EINVAL)?;
+    let abs = resolve(AT_FDCWD as u64, &user_path(path)?, mask & IN_DONT_FOLLOW == 0)?;
+    let node = fs::lookup(&abs)?;
+    if mask & IN_ONLYDIR != 0 && node.kind() != Kind::Dir {
+        return Err(Errno::ENOTDIR);
+    }
+    let events = mask & 0x0000_0fff;
+    if events == 0 {
+        return Err(Errno::EINVAL);
+    }
+    Ok(ino.add_watch(abs, events, mask & IN_MASK_ADD != 0) as u64)
+}
+
+pub fn inotify_rm_watch(fd: u64, wd: u64) -> SysResult {
+    let f = super::io::file(fd)?;
+    f.file.as_inotify().ok_or(Errno::EINVAL)?.rm_watch(wd as i32)?;
     Ok(0)
 }

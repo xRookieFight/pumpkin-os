@@ -80,6 +80,9 @@ pub trait File: Send + Sync {
     fn as_epoll(&self) -> Option<&crate::linux::epoll::Epoll> {
         None
     }
+    fn as_inotify(&self) -> Option<&super::notify::Inotify> {
+        None
+    }
 }
 
 /// File description shared between dup'd fds: the file plus its status flags.
@@ -122,11 +125,26 @@ pub struct InodeFile {
     path: String,
     offset: Mutex<u64>,
     append: bool,
+    /// Something was written through this open file, so closing it is an inotify CLOSE_WRITE.
+    written: core::sync::atomic::AtomicBool,
 }
 
 impl InodeFile {
     pub fn new(inode: Arc<dyn Inode>, path: String, append: bool) -> Arc<Self> {
-        Arc::new(Self { inode, path, offset: Mutex::new(0), append })
+        Arc::new(Self { inode, path, offset: Mutex::new(0), append, written: Default::default() })
+    }
+
+    fn wrote(&self) {
+        self.written.store(true, core::sync::atomic::Ordering::Relaxed);
+        super::notify::event(&self.path, super::notify::IN_MODIFY, false);
+    }
+}
+
+impl Drop for InodeFile {
+    fn drop(&mut self) {
+        if self.written.load(core::sync::atomic::Ordering::Relaxed) {
+            super::notify::event(&self.path, super::notify::IN_CLOSE_WRITE, false);
+        }
     }
 }
 
@@ -149,6 +167,7 @@ impl File for InodeFile {
         }
         let n = self.inode.write_at(*off, data)?;
         *off += n as u64;
+        self.wrote();
         Ok(n)
     }
 
@@ -157,7 +176,9 @@ impl File for InodeFile {
     }
 
     fn pwrite(&self, data: &[u8], off: u64) -> FsResult<usize> {
-        self.inode.write_at(off, data)
+        let n = self.inode.write_at(off, data)?;
+        self.wrote();
+        Ok(n)
     }
 
     fn seek(&self, delta: i64, whence: u32) -> FsResult<u64> {

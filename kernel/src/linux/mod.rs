@@ -137,6 +137,9 @@ pub fn dispatch(frame: &mut TrapFrame) -> i64 {
         273 => Ok(0), // set_robust_list: we never need to walk it
         280 => fs::utimensat(a[0], a[1], a[2], a[3]),
         281 => epoll::epoll_wait(a[0], a[1], a[2], a[3]), // epoll_pwait, mask ignored
+        253 => fs::inotify_init1(0),
+        254 => fs::inotify_add_watch(a[0], a[1], a[2]),
+        255 => fs::inotify_rm_watch(a[0], a[1]),
         284 => epoll::eventfd2(a[0], 0),
         285 => fs::fallocate(a[0], a[1], a[2], a[3]),
         288 => net::accept4(a[0], a[1], a[2], a[3]),
@@ -144,6 +147,7 @@ pub fn dispatch(frame: &mut TrapFrame) -> i64 {
         291 => epoll::epoll_create1(a[0]),
         292 => io::dup3(a[0], a[1], a[2]),
         293 => io::pipe2(a[0], a[1]),
+        294 => fs::inotify_init1(a[0]),
         295 => io::preadv(a[0], a[1], a[2], a[3]),
         296 => io::pwritev(a[0], a[1], a[2], a[3]),
         302 => prlimit64(a[0], a[1], a[2], a[3]),
