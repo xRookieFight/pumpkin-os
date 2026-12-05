@@ -13,7 +13,7 @@ use crate::linux::errno::Errno;
 type Generator = fn() -> String;
 
 pub fn new() -> Arc<dyn Inode> {
-    let files: [(&str, Generator); 7] = [
+    let files: [(&str, Generator); 8] = [
         ("meminfo", meminfo),
         ("cpuinfo", cpuinfo),
         ("stat", stat),
@@ -21,6 +21,8 @@ pub fn new() -> Arc<dyn Inode> {
         ("loadavg", || String::from("0.00 0.00 0.00 1/1 1\n")),
         ("version", || String::from("Linux version 6.1.0-pumpkin (pumpkin-os)\n")),
         ("filesystems", || String::from("nodev\ttmpfs\nnodev\tproc\n")),
+        // not a linux file: there's no netlink for getifaddrs, and the shell wants our address
+        ("ipaddr", || crate::net::address().map(|a| a + "\n").unwrap_or_default()),
     ];
     let mut entries: BTreeMap<String, Arc<dyn Inode>> = BTreeMap::new();
     for (name, generate) in files {

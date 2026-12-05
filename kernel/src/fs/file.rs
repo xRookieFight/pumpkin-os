@@ -70,6 +70,10 @@ pub trait File: Send + Sync {
     fn getdents(&self) -> FsResult<Vec<super::DirEntry>> {
         Err(Errno::ENOTDIR)
     }
+    /// Physical memory behind the file and its size, for files mmap can map straight in.
+    fn mmap_phys(&self) -> Option<(u64, u64)> {
+        None
+    }
     fn as_socket(&self) -> Option<&dyn crate::net::socket::Socket> {
         None
     }

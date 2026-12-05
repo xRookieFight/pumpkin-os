@@ -2,6 +2,8 @@
 //! The GUI takes the screen over later through /dev/fb0, this is only for boot.
 
 use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster, get_raster_width};
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use spin::Mutex;
 
 use crate::boot::Framebuffer;
@@ -43,6 +45,39 @@ struct Console {
 unsafe impl Send for Console {}
 
 static CONSOLE: Mutex<Option<Console>> = Mutex::new(None);
+/// Set once user space maps /dev/fb0; from then on the screen is theirs and the log only goes
+/// to serial.
+static HANDED_OVER: AtomicBool = AtomicBool::new(false);
+
+/// What /dev/fb0 describes.
+#[derive(Clone, Copy)]
+pub struct Info {
+    pub phys: u64,
+    pub width: usize,
+    pub height: usize,
+    pub pitch: usize,
+    pub bpp: u16,
+}
+
+pub fn info() -> Option<Info> {
+    let con = CONSOLE.lock();
+    let fb = &con.as_ref()?.fb;
+    Some(Info {
+        phys: fb.addr as u64 - crate::mm::hhdm(),
+        width: fb.width,
+        height: fb.height,
+        pitch: fb.pitch,
+        bpp: fb.bpp,
+    })
+}
+
+pub fn size() -> Option<(usize, usize)> {
+    CONSOLE.lock().as_ref().map(|c| (c.fb.width, c.fb.height))
+}
+
+pub fn hand_over() {
+    HANDED_OVER.store(true, Ordering::Relaxed);
+}
 
 pub fn init(fb: Option<Framebuffer>) {
     let Some(fb) = fb else { return };
@@ -72,6 +107,9 @@ pub fn init(fb: Option<Framebuffer>) {
 }
 
 pub fn write_str(s: &str) {
+    if HANDED_OVER.load(Ordering::Relaxed) {
+        return;
+    }
     if let Some(con) = CONSOLE.lock().as_mut() {
         for c in s.chars() {
             con.put(c);

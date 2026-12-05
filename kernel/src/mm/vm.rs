@@ -29,6 +29,9 @@ pub const PROT_EXEC: u32 = 4;
 struct Vma {
     end: u64,
     prot: u32,
+    /// Device memory (the framebuffer) behind the region's first page. Those pages belong to
+    /// the device, so unmapping them never frees anything.
+    phys: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -63,7 +66,14 @@ impl AddressSpace {
     pub fn map(&mut self, start: u64, len: u64, prot: u32) {
         let end = start + page_up(len);
         self.unmap(start, end - start);
-        self.vmas.insert(start, Vma { end, prot });
+        self.vmas.insert(start, Vma { end, prot, phys: None });
+    }
+
+    /// Maps device memory at `phys`. Pages come in on first touch like everything else.
+    pub fn map_device(&mut self, start: u64, len: u64, prot: u32, phys: u64) {
+        let end = start + page_up(len);
+        self.unmap(start, end - start);
+        self.vmas.insert(start, Vma { end, prot, phys: Some(phys) });
     }
 
     pub fn unmap(&mut self, start: u64, len: u64) {
@@ -79,7 +89,9 @@ impl AddressSpace {
             while addr < vma.end {
                 if let Ok((f, flush)) = pt.unmap(page(addr)) {
                     flush.flush();
-                    frame::free(f.start_address().as_u64(), 1);
+                    if vma.phys.is_none() {
+                        frame::free(f.start_address().as_u64(), 1);
+                    }
                     dropped = true;
                 }
                 addr += PAGE_SIZE;
@@ -99,7 +111,7 @@ impl AddressSpace {
         let mut addr = start;
         let mut dropped = false;
         while addr < end {
-            if self.vma(addr).is_some()
+            if self.vma(addr).is_some_and(|v| v.phys.is_none())
                 && let Ok((f, flush)) = pt.unmap(page(addr))
             {
                 flush.flush();
@@ -117,7 +129,11 @@ impl AddressSpace {
     /// copying. The old range ends up unmapped. Caller makes sure `new` doesn't overlap `old`.
     pub fn relocate(&mut self, old: u64, new: u64, len: u64) -> Result<(), Fault> {
         let len = page_up(len);
-        let prot = self.vma(old).ok_or(Fault)?.prot;
+        let vma = self.vma(old).ok_or(Fault)?;
+        if vma.phys.is_some() {
+            return Err(Fault);
+        }
+        let prot = vma.prot;
         if !self.covered(old, old + len) {
             return Err(Fault);
         }
@@ -156,7 +172,9 @@ impl AddressSpace {
                     // nobody wants their old contents back
                     if let Ok((f, flush)) = pt.unmap(page(addr)) {
                         flush.flush();
-                        frame::free(f.start_address().as_u64(), 1);
+                        if vma.phys.is_none() {
+                            frame::free(f.start_address().as_u64(), 1);
+                        }
                     }
                 } else if let Ok(flush) = unsafe { pt.update_flags(page(addr), flags) } {
                     flush.flush();
@@ -198,7 +216,7 @@ impl AddressSpace {
         if pt.translate_addr(VirtAddr::new(addr)).is_some() {
             return Ok(());
         }
-        let phys = frame::alloc_zeroed(1).ok_or(Fault)?;
+        let phys = self.backing(addr)?;
         unsafe {
             pt.map_to_with_table_flags(page(addr), pframe(phys), flags, table_flags(), &mut FrameSource)
                 .map_err(|_| Fault)?
@@ -244,7 +262,7 @@ impl AddressSpace {
         if pt.translate_addr(VirtAddr::new(addr)).is_some() {
             return Ok(());
         }
-        let phys = frame::alloc_zeroed(1).ok_or(Fault)?;
+        let phys = self.backing(addr)?;
         unsafe {
             pt.map_to_with_table_flags(page(addr), pframe(phys), pte_flags(vma.prot), table_flags(), &mut FrameSource)
                 .map_err(|_| Fault)?
@@ -255,6 +273,15 @@ impl AddressSpace {
 
     pub fn prot_at(&self, addr: u64) -> Option<u32> {
         self.vma(addr).map(|v| v.prot)
+    }
+
+    /// The frame a fault at `addr` gets: the device page for device regions, else a fresh one.
+    fn backing(&self, addr: u64) -> Result<u64, Fault> {
+        let (start, vma) = self.vmas.range(..=addr).next_back().filter(|(_, v)| addr < v.end).ok_or(Fault)?;
+        match vma.phys {
+            Some(phys) => Ok(phys + (addr & !(PAGE_SIZE - 1)) - start),
+            None => frame::alloc_zeroed(1).ok_or(Fault),
+        }
     }
 
     fn vma(&self, addr: u64) -> Option<Vma> {
@@ -277,8 +304,8 @@ impl AddressSpace {
         if let Some((&s, &v)) = self.vmas.range(..addr).next_back()
             && v.end > addr
         {
-            self.vmas.insert(s, Vma { end: addr, prot: v.prot });
-            self.vmas.insert(addr, v);
+            self.vmas.insert(s, Vma { end: addr, ..v });
+            self.vmas.insert(addr, Vma { phys: v.phys.map(|p| p + (addr - s)), ..v });
         }
     }
 
@@ -291,6 +318,17 @@ impl AddressSpace {
 
 impl Drop for AddressSpace {
     fn drop(&mut self) {
+        // device pages aren't ours to free, take them out before the walk below
+        let devices: alloc::vec::Vec<(u64, u64)> =
+            self.vmas.iter().filter(|(_, v)| v.phys.is_some()).map(|(s, v)| (*s, v.end)).collect();
+        let mut pt = self.table();
+        for (start, end) in devices {
+            for addr in (start..end).step_by(PAGE_SIZE as usize) {
+                if let Ok((_, flush)) = pt.unmap(page(addr)) {
+                    flush.ignore();
+                }
+            }
+        }
         // walk the user half and give back every frame, tables included
         unsafe fn free_level(phys: u64, level: u8) {
             let table = unsafe { &*(phys_to_virt(phys) as *const PageTable) };

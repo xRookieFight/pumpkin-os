@@ -109,6 +109,13 @@ pub fn init(settings: Settings) {
     *NET.lock() = Some(Net { nic, iface, sockets, dhcp, leased: false, closing: Vec::new() });
 }
 
+/// Our IPv4 address with prefix, once we have one.
+pub fn address() -> Option<String> {
+    let net = NET.lock();
+    let addr = net.as_ref()?.iface.ip_addrs().first()?;
+    Some(alloc::format!("{addr}"))
+}
+
 fn set_address(iface: &mut Interface, cidr: Ipv4Cidr, gw: Option<Ipv4Address>) {
     iface.update_ip_addrs(|addrs| {
         addrs.clear();

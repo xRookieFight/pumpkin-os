@@ -10,14 +10,21 @@ const MAP_FIXED: u64 = 0x10;
 const MAP_ANONYMOUS: u64 = 0x20;
 const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
 
-pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, _fd: u64, _off: u64) -> SysResult {
+pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> SysResult {
     if len == 0 || addr & 0xfff != 0 || flags & (MAP_SHARED | MAP_PRIVATE) == 0 {
         return Err(Errno::EINVAL);
     }
-    if flags & MAP_ANONYMOUS == 0 {
-        // file mappings come with the vfs
-        return Err(Errno::ENODEV);
-    }
+    // only device memory can be mapped from a file, the framebuffer in practice
+    let device = if flags & MAP_ANONYMOUS == 0 {
+        let f = super::io::file(fd)?;
+        let (phys, size) = f.file.mmap_phys().ok_or(Errno::ENODEV)?;
+        if off & 0xfff != 0 || off.saturating_add(page_up(len)) > page_up(size) {
+            return Err(Errno::EINVAL);
+        }
+        Some(phys + off)
+    } else {
+        None
+    };
     let len = page_up(len);
     if len >= USER_END {
         return Err(Errno::ENOMEM);
@@ -41,8 +48,11 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, _fd: u64, _off: u64) -> 
     } else {
         vm.find_free(len).ok_or(Errno::ENOMEM)?
     };
-    // MAP_SHARED anon only matters across fork, which we don't have, so it's the same as private
-    vm.map(at, len, prot);
+    match device {
+        Some(phys) => vm.map_device(at, len, prot, phys),
+        // MAP_SHARED anon only matters across fork, which we don't have, so it's the same as private
+        None => vm.map(at, len, prot),
+    }
     Ok(at)
 }
 

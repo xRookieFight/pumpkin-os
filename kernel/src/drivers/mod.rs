@@ -1,6 +1,7 @@
 pub mod acpi;
 pub mod block;
 pub mod fb;
+pub mod input;
 pub mod kbd;
 pub mod nic;
 pub mod pci;

@@ -42,6 +42,11 @@ extern "C" fn kmain() -> ! {
 
     fs::init(boot::module(&info, "initramfs"));
     net::init(net::Settings::load(&info));
+    // hmm, QEMU hands pointer input to whichever mouse the guest enabled last, so turning on the
+    // PS/2 one would starve the tablet
+    if !drivers::input::init() {
+        drivers::kbd::init_mouse();
+    }
     // init=/bin/pumpkin cwd=/data runs the server directly, handy before the shell exists
     let init = info.arg("init").unwrap_or("/sbin/init");
     let cwd = info.arg("cwd").unwrap_or("/");
