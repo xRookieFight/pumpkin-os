@@ -66,6 +66,19 @@ pub fn mprotect(addr: u64, len: u64, prot: u64) -> SysResult {
     Ok(0)
 }
 
+pub fn madvise(addr: u64, len: u64, advice: u64) -> SysResult {
+    const MADV_DONTNEED: u64 = 4;
+    const MADV_FREE: u64 = 8;
+    if addr & 0xfff != 0 {
+        return Err(Errno::EINVAL);
+    }
+    if advice == MADV_DONTNEED || advice == MADV_FREE {
+        current_process().ok_or(Errno::ESRCH)?.vm.lock().discard(addr, len);
+    }
+    // everything else is a hint we're free to ignore
+    Ok(0)
+}
+
 pub fn brk(want: u64) -> SysResult {
     let p = current_process().ok_or(Errno::ESRCH)?;
     let mut vm = p.vm.lock();

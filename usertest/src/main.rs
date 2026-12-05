@@ -33,6 +33,18 @@ fn main() {
         assert!(sum > 0);
     });
 
+    check("memory goes back after free", || {
+        let before = free_kb();
+        // black_box, or llvm happily deletes the whole allocation
+        let v = std::hint::black_box(vec![1u8; 256 * 1024 * 1024]);
+        assert_eq!(v[v.len() - 1], 1);
+        let during = free_kb();
+        drop(v);
+        let after = free_kb();
+        assert!(before - during > 200_000, "allocation didn't show up: {before} -> {during}");
+        assert!(after > during + 200_000, "free didn't give memory back: {during} -> {after}");
+    });
+
     check("hashmap (getrandom)", || {
         let m: HashMap<u32, u32> = (0..1000).map(|i| (i, i * 2)).collect();
         assert_eq!(m[&500], 1000);
@@ -230,4 +242,10 @@ fn check(name: &str, f: impl FnOnce()) {
     print!("usertest: {name} ... ");
     f();
     println!("ok");
+}
+
+fn free_kb() -> i64 {
+    let info = fs::read_to_string("/proc/meminfo").unwrap();
+    let line = info.lines().find(|l| l.starts_with("MemFree:")).unwrap();
+    line.split_whitespace().nth(1).unwrap().parse().unwrap()
 }

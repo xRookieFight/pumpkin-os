@@ -54,7 +54,7 @@ pub fn dispatch(frame: &mut TrapFrame) -> i64 {
             task::yield_now();
             Ok(0)
         }
-        28 => Ok(0), // madvise: advice taken under consideration
+        28 => mem::madvise(a[0], a[1], a[2]),
         32 => io::dup(a[0]),
         33 => io::dup2(a[0], a[1]),
         35 => time::nanosleep(a[0], a[1]),

@@ -85,6 +85,23 @@ impl AddressSpace {
         }
     }
 
+    /// Gives the frames behind a range back but keeps the regions, so the next touch gets fresh
+    /// zero pages. That's MADV_DONTNEED on private anonymous memory.
+    pub fn discard(&mut self, start: u64, len: u64) {
+        let end = start + page_up(len);
+        let mut pt = self.table();
+        let mut addr = start;
+        while addr < end {
+            if self.vma(addr).is_some()
+                && let Ok((f, flush)) = pt.unmap(page(addr))
+            {
+                flush.flush();
+                frame::free(f.start_address().as_u64(), 1);
+            }
+            addr += PAGE_SIZE;
+        }
+    }
+
     pub fn protect(&mut self, start: u64, len: u64, prot: u32) -> Result<(), Fault> {
         let end = start + page_up(len);
         if !self.covered(start, end) {
