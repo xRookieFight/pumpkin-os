@@ -1,5 +1,5 @@
-//! The persistent data disk: the first virtio-blk device, FAT32, mounted at /data. A blank disk
-//! gets formatted on first boot, so a fresh sparse image is all the host has to provide, and the
+//! The persistent data disk: the first disk that is blank or already FAT, mounted at /data. A
+//! blank disk gets formatted on first boot, so a fresh sparse image is all the host has to provide, and the
 //! image can be loop mounted on any OS to get at the world and configs.
 //!
 //! fatfs hands out files and directories that borrow the filesystem, which doesn't fit inodes
@@ -15,12 +15,8 @@ use core::any::Any;
 
 use fatfs::{Read as _, Seek as _, SeekFrom, Write as _};
 use spin::Mutex;
-use virtio_drivers::device::blk::{SECTOR_SIZE, VirtIOBlk};
-use virtio_drivers::transport::DeviceType;
-use virtio_drivers::transport::pci::PciTransport;
-
 use super::{DirEntry, FsResult, Inode, Kind, Metadata};
-use crate::drivers::virtio::{self, KernelHal};
+use crate::drivers::block::{self, BlockDevice};
 use crate::linux::errno::Errno;
 use crate::mm::{frame, phys_to_virt};
 
@@ -32,20 +28,29 @@ static FS: Mutex<Option<Fs>> = Mutex::new(None);
 static NODES: Mutex<BTreeMap<String, Weak<Node>>> = Mutex::new(BTreeMap::new());
 
 /// Finds the data disk, formats it if it's blank and returns the root directory to mount.
-/// None if there's no disk or it holds something that isn't FAT (never formatted over).
+/// Disks holding anything other than FAT (the one we booted from, say) are never touched.
 pub fn mount() -> Option<Arc<dyn Inode>> {
-    let transport = virtio::find(DeviceType::Block)?;
-    let blk = VirtIOBlk::<KernelHal, PciTransport>::new(transport)
-        .inspect_err(|e| kprintln!("fat: virtio-blk init failed: {e:?}"))
-        .ok()?;
-    let mut disk = Disk::new(blk);
-    kprintln!("fat: data disk, {} MiB", disk.len >> 20);
+    let fs = block::probe().into_iter().find_map(open)?;
+    if let Ok(stats) = fs.stats() {
+        let mib = |c: u32| u64::from(c) * u64::from(stats.cluster_size()) >> 20;
+        kprintln!("fat: {:?}, {} MiB free of {} MiB", fs.fat_type(), mib(stats.free_clusters()), mib(stats.total_clusters()));
+    }
+    *FS.lock() = Some(fs);
+    Some(node(String::new(), true))
+}
+
+fn open(dev: alloc::boxed::Box<dyn BlockDevice>) -> Option<Fs> {
+    let name = String::from(dev.name());
+    if 4096 % dev.block_size() != 0 {
+        kprintln!("fat: {name} has {} byte blocks, skipping", dev.block_size());
+        return None;
+    }
+    let mut disk = Disk::new(dev);
     if disk.len < 1 << 20 {
-        kprintln!("fat: too small to bother");
         return None;
     }
     if disk.is_blank() {
-        kprintln!("fat: blank disk, formatting");
+        kprintln!("fat: {name} is blank, formatting it as the data disk");
         let label = *b"PUMPKINDATA";
         if let Err(e) = fatfs::format_volume(&mut disk, fatfs::FormatVolumeOptions::new().volume_label(label)) {
             kprintln!("fat: format failed: {e:?}");
@@ -54,19 +59,16 @@ pub fn mount() -> Option<Arc<dyn Inode>> {
         let _ = disk.seek(SeekFrom::Start(0));
     }
     let options = fatfs::FsOptions::new().time_provider(Clock).update_accessed_date(false);
-    let fs = match Fs::new(disk, options) {
-        Ok(fs) => fs,
-        Err(e) => {
-            kprintln!("fat: not a FAT filesystem, leaving it alone ({e:?})");
-            return None;
+    match Fs::new(disk, options) {
+        Ok(fs) => {
+            kprintln!("fat: using {name} as the data disk");
+            Some(fs)
         }
-    };
-    if let Ok(stats) = fs.stats() {
-        let mib = |c: u32| u64::from(c) * u64::from(stats.cluster_size()) >> 20;
-        kprintln!("fat: {:?}, {} MiB free of {} MiB", fs.fat_type(), mib(stats.free_clusters()), mib(stats.total_clusters()));
+        Err(_) => {
+            kprintln!("fat: {name} holds something other than FAT, leaving it alone");
+            None
+        }
     }
-    *FS.lock() = Some(fs);
-    Some(node(String::new(), true))
 }
 
 pub fn unmount() {
@@ -354,7 +356,6 @@ impl Inode for Node {
 }
 
 const BLOCK: u64 = 4096;
-const SECTORS_PER_BLOCK: usize = (BLOCK as usize) / SECTOR_SIZE;
 /// 16 MiB of cached disk blocks, kept in page frames rather than the kernel heap.
 const CACHE_BLOCKS: usize = 4096;
 
@@ -376,7 +377,9 @@ impl fatfs::IoError for DiskError {
 /// The block device as one seekable byte stream, which is what fatfs wants. 4 KiB blocks are
 /// cached, writes go straight through so a power cut loses nothing that was acknowledged.
 struct Disk {
-    blk: VirtIOBlk<KernelHal, PciTransport>,
+    dev: alloc::boxed::Box<dyn BlockDevice>,
+    /// Device blocks per cache block.
+    per_block: u64,
     pos: u64,
     /// Rounded down to whole blocks, the odd tail sectors are never used.
     len: u64,
@@ -384,13 +387,11 @@ struct Disk {
     order: VecDeque<u64>,
 }
 
-// hmm, VirtIOBlk holds raw pointers into its queues; it only ever lives behind the FS lock
-unsafe impl Send for Disk {}
-
 impl Disk {
-    fn new(blk: VirtIOBlk<KernelHal, PciTransport>) -> Self {
-        let len = blk.capacity() * SECTOR_SIZE as u64 / BLOCK * BLOCK;
-        Self { blk, pos: 0, len, cache: BTreeMap::new(), order: VecDeque::new() }
+    fn new(dev: alloc::boxed::Box<dyn BlockDevice>) -> Self {
+        let len = dev.blocks() * dev.block_size() as u64 / BLOCK * BLOCK;
+        let per_block = BLOCK / dev.block_size() as u64;
+        Self { dev, per_block, pos: 0, len, cache: BTreeMap::new(), order: VecDeque::new() }
     }
 
     fn is_blank(&mut self) -> bool {
@@ -410,7 +411,7 @@ impl Disk {
                     frame::alloc(1).ok_or(DiskError)?
                 };
                 let buf = unsafe { core::slice::from_raw_parts_mut(phys_to_virt(phys), BLOCK as usize) };
-                if let Err(e) = self.blk.read_blocks(n as usize * SECTORS_PER_BLOCK, buf) {
+                if let Err(e) = self.dev.read(n * self.per_block, buf) {
                     kprintln!("fat: read of block {n} failed: {e:?}");
                     frame::free(phys, 1);
                     return Err(DiskError);
@@ -451,7 +452,7 @@ impl fatfs::Write for Disk {
         let block = self.block(n)?;
         block[inner..inner + take].copy_from_slice(&data[..take]);
         let block = unsafe { core::slice::from_raw_parts(block.as_ptr(), BLOCK as usize) };
-        if let Err(e) = self.blk.write_blocks(n as usize * SECTORS_PER_BLOCK, block) {
+        if let Err(e) = self.dev.write(n * self.per_block, block) {
             kprintln!("fat: write of block {n} failed: {e:?}");
             // the cached copy no longer matches the disk, drop it
             if let Some(phys) = self.cache.remove(&n) {
@@ -465,7 +466,7 @@ impl fatfs::Write for Disk {
     }
 
     fn flush(&mut self) -> Result<(), DiskError> {
-        self.blk.flush().map_err(|_| DiskError)
+        self.dev.flush().map_err(|_| DiskError)
     }
 }
 

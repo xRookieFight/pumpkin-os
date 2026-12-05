@@ -17,6 +17,7 @@ selftest = []
 limine = "0.5"
 x86_64 = { version = "0.15", default-features = false, features = ["instructions"] }
 spin = { version = "0.10", default-features = false, features = ["spin_mutex", "once"] }
+bitflags = { version = "2", default-features = false }
 linked_list_allocator = "0.10"
 noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = ["regular", "size_16", "unicode-basic-latin", "unicode-specials"] }
 virtio-drivers = { version = "0.13", default-features = false, features = ["alloc"] }

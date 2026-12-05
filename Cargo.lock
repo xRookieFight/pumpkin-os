@@ -134,6 +134,7 @@ dependencies = [
 name = "kernel"
 version = "0.1.0"
 dependencies = [
+ "bitflags 2.13.2",
  "fatfs",
  "limine",
  "linked_list_allocator",

@@ -1,5 +1,6 @@
 //! Glue between virtio-drivers and our memory management.
 
+use alloc::vec::Vec;
 use core::ptr::NonNull;
 
 use virtio_drivers::transport::pci::PciTransport;
@@ -12,21 +13,25 @@ use crate::mm::{self, frame};
 
 /// The first PCI virtio device of type `ty`, bus mastering on and ready for its driver.
 pub fn find(ty: DeviceType) -> Option<PciTransport> {
+    find_all(ty).into_iter().next()
+}
+
+/// Every PCI virtio device of type `ty`.
+pub fn find_all(ty: DeviceType) -> Vec<PciTransport> {
     let mut root = pci::root();
-    for bus in 0..=255u8 {
-        for (df, info) in root.enumerate_bus(bus) {
-            if virtio_drivers::transport::pci::virtio_device_type(&info) != Some(ty) {
-                continue;
-            }
-            root.set_command(df, Command::IO_SPACE | Command::MEMORY_SPACE | Command::BUS_MASTER);
-            match PciTransport::new::<KernelHal, _>(&mut root, df) {
-                Ok(t) if t.device_type() == ty => return Some(t),
-                Ok(_) => {}
-                Err(e) => kprintln!("virtio: {df} looks like a {ty:?} but won't talk: {e:?}"),
-            }
+    let mut out = Vec::new();
+    for (df, info) in pci::devices() {
+        if virtio_drivers::transport::pci::virtio_device_type(&info) != Some(ty) {
+            continue;
+        }
+        root.set_command(df, Command::IO_SPACE | Command::MEMORY_SPACE | Command::BUS_MASTER);
+        match PciTransport::new::<KernelHal, _>(&mut root, df) {
+            Ok(t) if t.device_type() == ty => out.push(t),
+            Ok(_) => {}
+            Err(e) => kprintln!("virtio: {df} looks like a {ty:?} but won't talk: {e:?}"),
         }
     }
-    None
+    out
 }
 
 pub struct KernelHal;

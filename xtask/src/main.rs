@@ -38,6 +38,7 @@ flags:
   --pumpkin   boot straight into build/bin/pumpkin instead of /sbin/init (build, run)
   --server    headless server image, build/pumpkin-os-server.iso: Pumpkin as init, serial
               console, release kernel (build, run, smoke)
+  --disk      data disk controller in QEMU: virtio (default), scsi, nvme or sata (run, test, smoke)
   --cmdline   extra kernel arguments baked into the image, e.g. static networking:
               --cmdline \"ip=203.0.113.7/24 gw=203.0.113.1 dns=1.1.1.1\"
 ";
@@ -49,6 +50,8 @@ struct Flags {
     pumpkin: bool,
     server: bool,
     cmdline: String,
+    /// Which controller the data disk hangs off in QEMU.
+    disk: String,
 }
 
 fn main() -> Result<()> {
@@ -67,6 +70,7 @@ fn main() -> Result<()> {
                 flags.release = true;
             }
             "--cmdline" => flags.cmdline = args.next().context("--cmdline needs a value")?,
+            "--disk" => flags.disk = args.next().context("--disk needs virtio, scsi, nvme or sata")?,
             other => bail!("unknown flag {other}\n\n{HELP}"),
         }
     }
@@ -345,7 +349,7 @@ fn run(flags: &Flags) -> Result<()> {
         cmd.args(["-display", "none"]);
     }
     // forward the Minecraft port so a client on the host can join localhost:25565
-    sh(cmd.args(data_disk(&disk)).args(["-netdev", "user,id=net0,hostfwd=tcp::25565-:25565"]))
+    sh(cmd.args(data_disk(&disk, &flags)?).args(["-netdev", "user,id=net0,hostfwd=tcp::25565-:25565"]))
 }
 
 fn test(flags: &Flags) -> Result<()> {
@@ -356,7 +360,7 @@ fn test(flags: &Flags) -> Result<()> {
     let disk = build_dir().join("test-data.img");
     blank_disk(&disk, 128 << 20)?;
     let mut child = qemu(&iso, flags)?
-        .args(data_disk(&disk))
+        .args(data_disk(&disk, &flags)?)
         .args(["-display", "none"])
         .arg("-netdev")
         .arg(format!("user,id=net0,hostfwd=tcp:127.0.0.1:{host_port}-:{USERTEST_ECHO_PORT}"))
@@ -413,13 +417,21 @@ fn blank_disk(path: &Path, size: u64) -> Result<()> {
     Ok(())
 }
 
-fn data_disk(path: &Path) -> [String; 4] {
-    [
-        "-drive".into(),
-        format!("file={},if=none,id=data,format=raw", path.display()),
-        "-device".into(),
-        "virtio-blk-pci,drive=data".into(),
-    ]
+fn data_disk(path: &Path, flags: &Flags) -> Result<Vec<String>> {
+    let mut args = vec!["-drive".into(), format!("file={},if=none,id=data,format=raw", path.display())];
+    let devices: &[&str] = match flags.disk.as_str() {
+        "" | "virtio" => &["virtio-blk-pci,drive=data"],
+        "scsi" => &["virtio-scsi-pci,id=scsi", "scsi-hd,drive=data,bus=scsi.0"],
+        "nvme" => &["nvme,serial=pumpkin-data,drive=data"],
+        // q35's built in AHCI; the CD sits on another port
+        "sata" => &["ide-hd,drive=data,bus=ide.4"],
+        other => bail!("unknown disk type {other}, want virtio, scsi, nvme or sata"),
+    };
+    for d in devices {
+        args.push("-device".into());
+        args.push((*d).into());
+    }
+    Ok(args)
 }
 
 /// After a selftest run: the image must pass fsck and hold the file usertest left behind.
@@ -472,7 +484,7 @@ fn smoke(flags: &Flags) -> Result<()> {
     let disk = build_dir().join("smoke-data.img");
     blank_disk(&disk, 1 << 30)?;
     let mut child = qemu(&iso, &flags)?
-        .args(data_disk(&disk))
+        .args(data_disk(&disk, &flags)?)
         .args(["-display", "none"])
         .arg("-netdev")
         .arg(format!("user,id=net0,hostfwd=tcp:127.0.0.1:{host_port}-:25565"))
