@@ -29,6 +29,20 @@ pub fn write_str(s: &str) {
     }
 }
 
+/// A received byte, if one is waiting. Terminals send CR for enter, so that becomes LF.
+pub fn try_read() -> Option<u8> {
+    let _guard = LOCK.lock();
+    unsafe {
+        if inb(5) & 1 == 0 {
+            return None;
+        }
+        Some(match inb(0) {
+            b'\r' => b'\n',
+            b => b,
+        })
+    }
+}
+
 /// Only for the panic path, where whoever held the lock is never coming back.
 pub unsafe fn force_unlock() {
     unsafe { LOCK.force_unlock() };

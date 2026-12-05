@@ -101,10 +101,10 @@ pub fn console() -> Arc<dyn File> {
 }
 
 impl File for DevFile {
-    fn read(&self, buf: &mut [u8], _nonblock: bool) -> FsResult<usize> {
+    fn read(&self, buf: &mut [u8], nonblock: bool) -> FsResult<usize> {
         match self.dev {
-            // no keyboard on the console, so reading it is an immediate EOF
-            Device::Null | Device::Console => Ok(0),
+            Device::Null => Ok(0),
+            Device::Console => crate::drivers::tty::read(buf, nonblock),
             Device::Zero => {
                 buf.fill(0);
                 Ok(buf.len())
@@ -145,7 +145,7 @@ impl File for DevFile {
 
     fn ready(&self) -> Ready {
         match self.dev {
-            Device::Console => Ready { write: true, ..Ready::default() },
+            Device::Console => Ready { read: crate::drivers::tty::readable(), write: true, ..Ready::default() },
             _ => Ready { read: true, write: true, ..Ready::default() },
         }
     }
