@@ -41,13 +41,16 @@ extern "C" fn kmain() -> ! {
 
     fs::init(boot::module(&info, "initramfs"));
     net::init();
-    match task::spawn_path("/sbin/init", &["/sbin/init"], &["HOME=/", "TERM=linux", "PATH=/bin:/sbin"]) {
+    // init=/bin/pumpkin cwd=/data runs the server directly, handy before the shell exists
+    let init = info.arg("init").unwrap_or("/sbin/init");
+    let cwd = info.arg("cwd").unwrap_or("/");
+    match task::spawn_path(init, cwd, &[init], &["HOME=/", "TERM=linux", "PATH=/bin:/sbin"]) {
         Ok(pid) => {
             #[cfg(feature = "selftest")]
             selftest::set_init_pid(pid);
             kprintln!("started init as pid {pid}");
         }
-        Err(e) => kprintln!("can't start /sbin/init: {e}"),
+        Err(e) => kprintln!("can't start {init}: {e}"),
     }
 
     task::idle_loop();

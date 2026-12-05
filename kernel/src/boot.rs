@@ -6,8 +6,9 @@ use limine::BaseRevision;
 use limine::file::File;
 use limine::memory_map::Entry;
 use limine::request::{
-    BootloaderInfoRequest, DateAtBootRequest, FramebufferRequest, HhdmRequest, MemoryMapRequest,
-    ModuleRequest, RequestsEndMarker, RequestsStartMarker, StackSizeRequest,
+    BootloaderInfoRequest, DateAtBootRequest, ExecutableCmdlineRequest, FramebufferRequest,
+    HhdmRequest, MemoryMapRequest, ModuleRequest, RequestsEndMarker, RequestsStartMarker,
+    StackSizeRequest,
 };
 
 #[used]
@@ -43,6 +44,10 @@ static MODULES: ModuleRequest = ModuleRequest::new();
 static DATE: DateAtBootRequest = DateAtBootRequest::new();
 
 #[used]
+#[unsafe(link_section = ".limine_requests")]
+static CMDLINE: ExecutableCmdlineRequest = ExecutableCmdlineRequest::new();
+
+#[used]
 #[unsafe(link_section = ".limine_requests_start")]
 static _START: RequestsStartMarker = RequestsStartMarker::new();
 
@@ -67,6 +72,15 @@ pub struct BootInfo {
     pub modules: &'static [&'static File],
     /// Wall clock time at boot, since the unix epoch.
     pub boot_time: Duration,
+    /// Kernel command line from limine.conf, `key=value` words.
+    pub cmdline: &'static str,
+}
+
+impl BootInfo {
+    /// Value of `key=value` on the command line.
+    pub fn arg(&self, key: &str) -> Option<&'static str> {
+        self.cmdline.split_whitespace().find_map(|w| w.strip_prefix(key)?.strip_prefix('='))
+    }
 }
 
 /// Finds a boot module by the name given in limine.conf's module_string.
@@ -95,5 +109,6 @@ pub fn info() -> BootInfo {
         bootloader: BOOTLOADER.get_response().map_or("unknown", |r| r.name()),
         modules: MODULES.get_response().map_or(&[], |r| r.modules()),
         boot_time: DATE.get_response().map_or(Duration::ZERO, |r| r.timestamp()),
+        cmdline: CMDLINE.get_response().and_then(|r| r.cmdline().to_str().ok()).unwrap_or(""),
     }
 }

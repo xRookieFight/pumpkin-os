@@ -33,7 +33,7 @@ const AT_EXECFN: u64 = 31;
 
 /// Starts the executable at `path` as a new process with the console on fds 0-2.
 /// Returns the pid.
-pub fn spawn_path(path: &str, argv: &[&str], envp: &[&str]) -> Result<u32, &'static str> {
+pub fn spawn_path(path: &str, cwd: &str, argv: &[&str], envp: &[&str]) -> Result<u32, &'static str> {
     let inode = crate::fs::lookup(path).map_err(|_| "no such file")?;
     let size = inode.metadata().size as usize;
     let mut image = alloc::vec![0u8; size];
@@ -46,13 +46,14 @@ pub fn spawn_path(path: &str, argv: &[&str], envp: &[&str]) -> Result<u32, &'sta
         files.insert(OpenFile::new(crate::fs::console(), O_RDWR), false).map_err(|_| "fd table")?;
     }
     let name = path.rsplit('/').next().unwrap_or(path);
-    spawn(name, path, &image, argv, envp, files)
+    spawn(name, path, cwd, &image, argv, envp, files)
 }
 
 /// Loads `image` into a new process and queues its main thread. Returns the pid.
 fn spawn(
     name: &str,
     exe: &str,
+    cwd: &str,
     image: &[u8],
     argv: &[&str],
     envp: &[&str],
@@ -104,7 +105,7 @@ fn spawn(
     ];
     let rsp = build_stack(&mut vm, argv, envp, &auxv).map_err(|_| "stack setup failed")?;
 
-    let process = Process::new(String::from(name), String::from(exe), vm, files, String::from("/"));
+    let process = Process::new(String::from(name), String::from(exe), vm, files, String::from(cwd));
     let pid = process.pid;
     let frame = TrapFrame {
         r15: 0,

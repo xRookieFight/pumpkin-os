@@ -34,12 +34,14 @@ commands:
 flags:
   --release   optimised kernel
   --uefi      boot QEMU through OVMF instead of SeaBIOS (run, test)
+  --pumpkin   boot straight into build/bin/pumpkin instead of /sbin/init (build, run)
 ";
 
 #[derive(Default)]
 struct Flags {
     release: bool,
     uefi: bool,
+    pumpkin: bool,
 }
 
 fn main() -> Result<()> {
@@ -50,6 +52,7 @@ fn main() -> Result<()> {
         match a.as_str() {
             "--release" => flags.release = true,
             "--uefi" => flags.uefi = true,
+            "--pumpkin" => flags.pumpkin = true,
             other => bail!("unknown flag {other}\n\n{HELP}"),
         }
     }
@@ -90,8 +93,9 @@ fn build_iso(flags: &Flags, selftest: bool) -> Result<PathBuf> {
     fs::create_dir_all(&efi)?;
 
     fs::copy(&kernel, boot.join("kernel"))?;
-    fs::write(boot.join("initramfs.cpio"), initramfs(selftest)?)?;
-    fs::write(limine_dir.join("limine.conf"), LIMINE_CONF)?;
+    fs::write(boot.join("initramfs.cpio"), initramfs(selftest, flags.pumpkin)?)?;
+    let cmdline = if flags.pumpkin { "init=/bin/pumpkin cwd=/data" } else { "" };
+    fs::write(limine_dir.join("limine.conf"), LIMINE_CONF.replace("{cmdline}", cmdline))?;
     for f in ["limine-bios.sys", "limine-bios-cd.bin", "limine-uefi-cd.bin"] {
         fs::copy(limine.join(f), limine_dir.join(f))?;
     }
@@ -122,12 +126,13 @@ timeout: 0
 /pumpkin-os
     protocol: limine
     path: boot():/boot/kernel
+    cmdline: {cmdline}
     module_path: boot():/boot/initramfs.cpio
     module_string: initramfs
 ";
 
 /// Root filesystem contents. The selftest image boots the usertest program as init.
-fn initramfs(selftest: bool) -> Result<Vec<u8>> {
+fn initramfs(selftest: bool, pumpkin: bool) -> Result<Vec<u8>> {
     let mut cpio = Cpio::default();
     cpio.dir("sbin");
     cpio.dir("bin");
@@ -136,6 +141,11 @@ fn initramfs(selftest: bool) -> Result<Vec<u8>> {
     cpio.file("etc/os-release", OS_RELEASE.as_bytes(), 0o644);
     if selftest {
         cpio.file("sbin/init", &fs::read(build_usertest()?)?, 0o755);
+    }
+    if pumpkin {
+        let bin = build_dir().join("bin/pumpkin");
+        let data = fs::read(&bin).with_context(|| format!("{} missing, run `cargo xtask pumpkin` first", bin.display()))?;
+        cpio.file("bin/pumpkin", &data, 0o755);
     }
     Ok(cpio.finish())
 }
@@ -262,7 +272,8 @@ fn git_head(dir: &Path) -> Result<String> {
 
 fn qemu(iso: &Path, flags: &Flags) -> Result<Command> {
     let mut cmd = Command::new("qemu-system-x86_64");
-    cmd.args(["-M", "q35", "-m", "2G", "-smp", "4", "-no-reboot"])
+    // Pumpkin wants room for its worlds; the selftest doesn't care either way
+    cmd.args(["-M", "q35", "-m", "4G", "-smp", "4", "-no-reboot"])
         .arg("-cdrom")
         .arg(iso)
         .args(["-serial", "stdio"])
