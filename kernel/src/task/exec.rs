@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use super::elf::{Elf, PF_R, PF_W, PF_X};
 use super::{Process, make_ready, new_user_thread};
 use crate::arch::trap::TrapFrame;
-use crate::fs::OpenFile;
+use crate::fs::{Inode, OpenFile};
 use crate::fs::file::{FdTable, O_RDWR};
 use crate::mm::vm::{AddressSpace, Fault, PROT_EXEC, PROT_READ, PROT_WRITE, STACK_SIZE, STACK_TOP, page_up};
 
@@ -35,31 +35,47 @@ const AT_EXECFN: u64 = 31;
 /// Returns the pid.
 pub fn spawn_path(path: &str, cwd: &str, argv: &[&str], envp: &[&str]) -> Result<u32, &'static str> {
     let inode = crate::fs::lookup(path).map_err(|_| "no such file")?;
-    let size = inode.metadata().size as usize;
-    let mut image = alloc::vec![0u8; size];
-    let n = inode.read_at(0, &mut image).map_err(|_| "read failed")?;
-    if n != size {
-        return Err("short read");
-    }
     let mut files = FdTable::default();
     for _ in 0..3 {
         files.insert(OpenFile::new(crate::fs::console(), O_RDWR), false).map_err(|_| "fd table")?;
     }
     let name = path.rsplit('/').next().unwrap_or(path);
-    spawn(name, path, cwd, &image, argv, envp, files)
+    spawn(name, path, cwd, &*inode, argv, envp, files)
 }
 
-/// Loads `image` into a new process and queues its main thread. Returns the pid.
+/// Reads exactly `buf.len()` bytes at `off`.
+fn read_exact(inode: &dyn Inode, mut off: u64, mut buf: &mut [u8]) -> Result<(), &'static str> {
+    while !buf.is_empty() {
+        let n = inode.read_at(off, buf).map_err(|_| "read failed")?;
+        if n == 0 {
+            return Err("file is truncated");
+        }
+        off += n as u64;
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
+/// Loads the executable in `image` into a new process and queues its main thread. Segments are
+/// streamed from the file, the kernel heap is far too small to hold a whole Pumpkin binary.
+/// Returns the pid.
 fn spawn(
     name: &str,
     exe: &str,
     cwd: &str,
-    image: &[u8],
+    image: &dyn Inode,
     argv: &[&str],
     envp: &[&str],
     files: FdTable,
 ) -> Result<u32, &'static str> {
-    let elf = Elf::parse(image)?;
+    let mut head = alloc::vec![0u8; 64];
+    read_exact(image, 0, &mut head).map_err(|_| "not an ELF file")?;
+    let need = Elf::header_len(&head).filter(|&n| n <= 64 * 1024).ok_or("program headers out of bounds")?;
+    if need > head.len() {
+        head.resize(need, 0);
+        read_exact(image, 0, &mut head)?;
+    }
+    let elf = Elf::parse(&head)?;
     let base = if elf.is_pie { PIE_BASE } else { 0 };
     let mut vm = AddressSpace::new();
 
@@ -80,7 +96,14 @@ fn spawn(
         // hmm, segments can share a boundary page in theory; rust/musl output keeps them page
         // aligned, so a plain map (which replaces) is fine here
         vm.map(start, end - start, prot);
-        vm.write_bytes(base + seg.vaddr, elf.bytes(&seg)?).map_err(|_| "segment write failed")?;
+        let mut chunk = alloc::vec![0u8; 64 * 1024];
+        let mut done = 0;
+        while done < seg.filesz {
+            let n = (seg.filesz - done).min(chunk.len() as u64) as usize;
+            read_exact(image, seg.offset + done, &mut chunk[..n])?;
+            vm.write_bytes(base + seg.vaddr + done, &chunk[..n]).map_err(|_| "segment write failed")?;
+            done += n as u64;
+        }
         image_end = image_end.max(end);
     }
     vm.brk_start = image_end;

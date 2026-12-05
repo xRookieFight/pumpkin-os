@@ -65,10 +65,15 @@ impl<'a> Elf<'a> {
         self.headers().filter(|(t, _)| *t == PT_LOAD).map(|(_, s)| s)
     }
 
-    pub fn bytes(&self, s: &Segment) -> Result<&'a [u8], &'static str> {
-        let start = s.offset as usize;
-        let end = start.checked_add(s.filesz as usize).ok_or("segment overflows")?;
-        self.data.get(start..end).ok_or("segment out of bounds")
+    /// How many bytes from the start of the file `parse` needs to see: the ELF header plus the
+    /// program headers. Only valid on a buffer that already holds the 64 byte ELF header.
+    pub fn header_len(head: &[u8]) -> Option<usize> {
+        if head.len() < 64 {
+            return None;
+        }
+        let phoff = u64_at(head, 32) as usize;
+        let phnum = u16_at(head, 56) as usize;
+        phoff.checked_add(phnum * PHENT)
     }
 
     fn headers(&self) -> impl Iterator<Item = (u32, Segment)> + '_ {

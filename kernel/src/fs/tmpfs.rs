@@ -9,6 +9,7 @@ use spin::Mutex;
 
 use super::{DirEntry, FsResult, Inode, Kind, Metadata, next_ino, now};
 use crate::linux::errno::Errno;
+use crate::mm::{frame, phys_to_virt};
 
 pub fn new_root() -> Arc<dyn Inode> {
     Arc::new(Dir::new(0o755))
@@ -113,12 +114,12 @@ impl Inode for Dir {
 
 pub struct File {
     common: Common,
-    data: Mutex<Vec<u8>>,
+    data: Mutex<Pages>,
 }
 
 impl File {
     fn new(perm: u32) -> Self {
-        Self { common: Common::new(perm), data: Mutex::new(Vec::new()) }
+        Self { common: Common::new(perm), data: Mutex::new(Pages::default()) }
     }
 }
 
@@ -128,43 +129,21 @@ impl Inode for File {
     }
 
     fn metadata(&self) -> Metadata {
-        self.common.meta(self.data.lock().len() as u64, 1)
+        self.common.meta(self.data.lock().len, 1)
     }
 
     fn read_at(&self, off: u64, buf: &mut [u8]) -> FsResult<usize> {
-        let data = self.data.lock();
-        let off = off as usize;
-        if off >= data.len() {
-            return Ok(0);
-        }
-        let n = buf.len().min(data.len() - off);
-        buf[..n].copy_from_slice(&data[off..off + n]);
-        Ok(n)
+        Ok(self.data.lock().read(off, buf))
     }
 
     fn write_at(&self, off: u64, src: &[u8]) -> FsResult<usize> {
-        let mut data = self.data.lock();
-        let off = off as usize;
-        let end = off.checked_add(src.len()).ok_or(Errno::EINVAL)?;
-        let cur = data.len();
-        if end > cur {
-            data.try_reserve(end - cur).map_err(|_| Errno::ENOSPC)?;
-            data.resize(end, 0);
-        }
-        data[off..end].copy_from_slice(src);
+        self.data.lock().write(off, src)?;
         *self.common.mtime.lock() = now();
         Ok(src.len())
     }
 
     fn truncate(&self, len: u64) -> FsResult<()> {
-        let mut data = self.data.lock();
-        let len = len as usize;
-        let cur = data.len();
-        if len > cur {
-            data.try_reserve(len - cur).map_err(|_| Errno::ENOSPC)?;
-        }
-        data.resize(len, 0);
-        data.shrink_to_fit();
+        self.data.lock().truncate(len)?;
         *self.common.mtime.lock() = now();
         Ok(())
     }
@@ -172,7 +151,105 @@ impl Inode for File {
     fn set_mtime(&self, ns: u64) {
         *self.common.mtime.lock() = ns;
     }
+}
 
+const PAGE: u64 = 4096;
+
+/// File contents as loose physical pages, so big files (the 100+ MiB Pumpkin binary, worlds)
+/// come out of the frame allocator instead of the small kernel heap. 0 means a hole that reads
+/// as zeros; the frame allocator never hands out page 0.
+#[derive(Default)]
+struct Pages {
+    pages: Vec<u64>,
+    len: u64,
+}
+
+impl Pages {
+    fn read(&self, off: u64, buf: &mut [u8]) -> usize {
+        if off >= self.len {
+            return 0;
+        }
+        let n = (buf.len() as u64).min(self.len - off) as usize;
+        let mut done = 0;
+        while done < n {
+            let at = off + done as u64;
+            let (idx, inner) = ((at / PAGE) as usize, (at % PAGE) as usize);
+            let take = (PAGE as usize - inner).min(n - done);
+            let dst = &mut buf[done..done + take];
+            match self.pages[idx] {
+                0 => dst.fill(0),
+                phys => unsafe {
+                    core::ptr::copy_nonoverlapping(phys_to_virt(phys).add(inner), dst.as_mut_ptr(), take);
+                },
+            }
+            done += take;
+        }
+        n
+    }
+
+    fn write(&mut self, off: u64, src: &[u8]) -> FsResult<()> {
+        let end = off.checked_add(src.len() as u64).ok_or(Errno::EINVAL)?;
+        self.grow_index(end)?;
+        let mut done = 0;
+        while done < src.len() {
+            let at = off + done as u64;
+            let (idx, inner) = ((at / PAGE) as usize, (at % PAGE) as usize);
+            let take = (PAGE as usize - inner).min(src.len() - done);
+            if self.pages[idx] == 0 {
+                self.pages[idx] = frame::alloc_zeroed(1).ok_or(Errno::ENOSPC)?;
+            }
+            unsafe {
+                core::ptr::copy_nonoverlapping(src[done..].as_ptr(), phys_to_virt(self.pages[idx]).add(inner), take);
+            }
+            done += take;
+        }
+        self.len = self.len.max(end);
+        Ok(())
+    }
+
+    fn truncate(&mut self, len: u64) -> FsResult<()> {
+        if len > self.len {
+            // growing just extends with a hole
+            self.grow_index(len)?;
+        } else {
+            let keep = len.div_ceil(PAGE) as usize;
+            for phys in self.pages.drain(keep..) {
+                if phys != 0 {
+                    frame::free(phys, 1);
+                }
+            }
+            self.pages.shrink_to_fit();
+            // the tail of the last kept page must read as zeros if the file grows again
+            if len % PAGE != 0
+                && let Some(&phys) = self.pages.last()
+                && phys != 0
+            {
+                let inner = (len % PAGE) as usize;
+                unsafe { core::ptr::write_bytes(phys_to_virt(phys).add(inner), 0, PAGE as usize - inner) };
+            }
+        }
+        self.len = len;
+        Ok(())
+    }
+
+    fn grow_index(&mut self, end: u64) -> FsResult<()> {
+        let need = end.div_ceil(PAGE) as usize;
+        if need > self.pages.len() {
+            self.pages.try_reserve(need - self.pages.len()).map_err(|_| Errno::ENOSPC)?;
+            self.pages.resize(need, 0);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Pages {
+    fn drop(&mut self) {
+        for &phys in &self.pages {
+            if phys != 0 {
+                frame::free(phys, 1);
+            }
+        }
+    }
 }
 
 pub struct Symlink {
