@@ -88,7 +88,12 @@ fn build_iso(flags: &Flags, selftest: bool) -> Result<PathBuf> {
     fs::create_dir_all(&efi)?;
 
     fs::copy(&kernel, boot.join("kernel"))?;
-    fs::write(limine_dir.join("limine.conf"), LIMINE_CONF)?;
+    let mut conf = String::from(LIMINE_CONF);
+    if selftest {
+        fs::copy(build_usertest()?, boot.join("init"))?;
+        conf.push_str("    module_path: boot():/boot/init\n    module_string: init\n");
+    }
+    fs::write(limine_dir.join("limine.conf"), conf)?;
     for f in ["limine-bios.sys", "limine-bios-cd.bin", "limine-uefi-cd.bin"] {
         fs::copy(limine.join(f), limine_dir.join(f))?;
     }
@@ -136,6 +141,20 @@ fn build_kernel(flags: &Flags, selftest: bool) -> Result<PathBuf> {
     let profile = if flags.release { "release" } else { "debug" };
     let target = if selftest { root().join("target/selftest") } else { root().join("target") };
     Ok(target.join("x86_64-unknown-none").join(profile).join("kernel"))
+}
+
+/// The userspace selftest, a static musl binary that runs as init.
+fn build_usertest() -> Result<PathBuf> {
+    sh(cargo().current_dir(root()).args([
+        "build",
+        "-q",
+        "-p",
+        "usertest",
+        "--release",
+        "--target",
+        "x86_64-unknown-linux-musl",
+    ]))?;
+    Ok(root().join("target/x86_64-unknown-linux-musl/release/usertest"))
 }
 
 /// Clones Limine at the pinned commit and builds its host side `limine` tool.

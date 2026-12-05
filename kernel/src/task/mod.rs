@@ -1,0 +1,373 @@
+//! Processes, threads and a round robin scheduler.
+//!
+//! The kernel is not preemptible: kernel code always runs with interrupts off, and only user code
+//! (or the idle loop) gets interrupted by the timer. That keeps locking trivial on one CPU.
+//! Threads that need to wait inside a syscall call `block_current`, which switches away.
+
+mod elf;
+mod exec;
+
+use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+use spin::Mutex;
+use x86_64::registers::model_specific::FsBase;
+use x86_64::VirtAddr;
+
+use crate::arch::context::{FpuState, context_switch};
+use crate::arch::{apic, percpu};
+use crate::linux::signal::SignalState;
+use crate::mm::frame;
+use crate::mm::vm::AddressSpace;
+
+pub use exec::spawn;
+
+const KSTACK_PAGES: usize = 16;
+
+pub struct Process {
+    pub pid: u32,
+    pub name: String,
+    pub vm: Mutex<AddressSpace>,
+    pub signals: Mutex<SignalState>,
+    exiting: AtomicBool,
+    exit_code: AtomicI32,
+    live_threads: AtomicUsize,
+}
+
+impl Process {
+    fn new(name: String, vm: AddressSpace) -> Arc<Self> {
+        Arc::new(Self {
+            pid: alloc_id(),
+            name,
+            vm: Mutex::new(vm),
+            signals: Mutex::new(SignalState::default()),
+            exiting: AtomicBool::new(false),
+            exit_code: AtomicI32::new(0),
+            live_threads: AtomicUsize::new(0),
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+enum State {
+    Ready = 0,
+    Running = 1,
+    Blocked = 2,
+    Dead = 3,
+}
+
+pub struct Thread {
+    pub tid: u32,
+    pub process: Option<Arc<Process>>,
+    kstack: Option<KernelStack>,
+    state: AtomicU8,
+    /// Where to write 0 and futex wake when this thread exits (set_tid_address / CLONE_CHILD_CLEARTID).
+    pub clear_child_tid: AtomicU64,
+    ctx: UnsafeCell<Context>,
+}
+
+// hmm, ctx is only touched by the scheduler with interrupts off on the one CPU we run on
+unsafe impl Sync for Thread {}
+unsafe impl Send for Thread {}
+
+struct Context {
+    rsp: u64,
+    fs_base: u64,
+    fpu: FpuState,
+}
+
+struct KernelStack {
+    phys: u64,
+    top: u64,
+}
+
+impl KernelStack {
+    fn new() -> Self {
+        let phys = frame::alloc(KSTACK_PAGES).expect("out of memory for a kernel stack");
+        let top = crate::mm::phys_to_virt(phys) as u64 + (KSTACK_PAGES as u64) * 4096;
+        Self { phys, top }
+    }
+}
+
+impl Drop for KernelStack {
+    fn drop(&mut self) {
+        frame::free(self.phys, KSTACK_PAGES);
+    }
+}
+
+impl Thread {
+    fn state(&self) -> State {
+        match self.state.load(Ordering::Relaxed) {
+            0 => State::Ready,
+            1 => State::Running,
+            2 => State::Blocked,
+            _ => State::Dead,
+        }
+    }
+
+    fn set_state(&self, s: State) {
+        self.state.store(s as u8, Ordering::Relaxed);
+    }
+
+    fn ctx(&self) -> *mut Context {
+        self.ctx.get()
+    }
+
+    pub fn set_fs_base(&self, v: u64) {
+        unsafe { (*self.ctx()).fs_base = v };
+        FsBase::write(VirtAddr::new(v));
+    }
+}
+
+struct Scheduler {
+    ready: VecDeque<Arc<Thread>>,
+    current: Option<Arc<Thread>>,
+    idle: Option<Arc<Thread>>,
+    /// Threads that finished but whose stack may still be in use until we've switched off it.
+    dead: Vec<Arc<Thread>>,
+    /// (deadline in monotonic ns, thread)
+    sleepers: Vec<(u64, Arc<Thread>)>,
+}
+
+static SCHED: Mutex<Scheduler> = Mutex::new(Scheduler {
+    ready: VecDeque::new(),
+    current: None,
+    idle: None,
+    dead: Vec::new(),
+    sleepers: Vec::new(),
+});
+
+static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+
+fn alloc_id() -> u32 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Turns the boot context into the idle thread. From here on there's always a current thread.
+pub fn init() {
+    let idle = Arc::new(Thread {
+        tid: 0,
+        process: None,
+        kstack: None,
+        state: AtomicU8::new(State::Running as u8),
+        clear_child_tid: AtomicU64::new(0),
+        ctx: UnsafeCell::new(Context { rsp: 0, fs_base: 0, fpu: FpuState::new() }),
+    });
+    let mut s = SCHED.lock();
+    s.idle = Some(idle.clone());
+    s.current = Some(idle);
+}
+
+/// The boot thread ends up here and only runs when nothing else can.
+pub fn idle_loop() -> ! {
+    loop {
+        crate::arch::idle_wait();
+        schedule();
+    }
+}
+
+pub fn current() -> Arc<Thread> {
+    SCHED.lock().current.clone().expect("no current thread")
+}
+
+pub fn current_process() -> Option<Arc<Process>> {
+    SCHED.lock().current.as_ref()?.process.clone()
+}
+
+/// Creates a user thread that will enter ring 3 with exactly `frame` in its registers.
+fn new_user_thread(process: Arc<Process>, frame: &crate::arch::trap::TrapFrame, fs_base: u64) -> Arc<Thread> {
+    use crate::arch::context::{SWITCH_SLOTS, trap_return};
+    use crate::arch::trap::TrapFrame;
+
+    let kstack = KernelStack::new();
+    let frame_size = core::mem::size_of::<TrapFrame>() as u64;
+    let frame_at = kstack.top - frame_size;
+    let ret_at = frame_at - 8;
+    let rsp = ret_at - (SWITCH_SLOTS as u64) * 8;
+    unsafe {
+        core::ptr::copy_nonoverlapping(frame, frame_at as *mut TrapFrame, 1);
+        (ret_at as *mut u64).write(trap_return as *const () as u64);
+        core::ptr::write_bytes(rsp as *mut u64, 0, SWITCH_SLOTS);
+    }
+
+    process.live_threads.fetch_add(1, Ordering::Relaxed);
+    let tid = if process.live_threads.load(Ordering::Relaxed) == 1 { process.pid } else { alloc_id() };
+    Arc::new(Thread {
+        tid,
+        process: Some(process),
+        kstack: Some(kstack),
+        state: AtomicU8::new(State::Ready as u8),
+        clear_child_tid: AtomicU64::new(0),
+        ctx: UnsafeCell::new(Context { rsp, fs_base, fpu: FpuState::new() }),
+    })
+}
+
+pub fn make_ready(t: Arc<Thread>) {
+    t.set_state(State::Ready);
+    SCHED.lock().ready.push_back(t);
+}
+
+/// Puts the current thread to sleep until someone calls `wake` on it.
+/// Caller must have parked an Arc to the thread somewhere first, or it's gone for good.
+pub fn block_current() {
+    current().set_state(State::Blocked);
+    schedule();
+}
+
+/// Blocks for at least `ns` nanoseconds.
+pub fn sleep_ns(ns: u64) {
+    sleep_until(apic::monotonic_ns().saturating_add(ns));
+}
+
+/// Blocks until the monotonic clock reaches `deadline` (ns). Wakeups happen on timer ticks, so
+/// this can run up to a tick late, never early.
+pub fn sleep_until(deadline: u64) {
+    while apic::monotonic_ns() < deadline {
+        let me = current();
+        SCHED.lock().sleepers.push((deadline, me));
+        block_current();
+    }
+}
+
+pub fn yield_now() {
+    schedule();
+}
+
+/// Timer hook. Wakes sleepers and, if we interrupted user code or idle, rotates the run queue.
+pub fn on_tick(from_user: bool) {
+    let now = apic::monotonic_ns();
+    let preempt = {
+        let mut s = SCHED.lock();
+        let mut i = 0;
+        while i < s.sleepers.len() {
+            if s.sleepers[i].0 <= now {
+                let (_, t) = s.sleepers.swap_remove(i);
+                if t.state() == State::Blocked {
+                    t.set_state(State::Ready);
+                    s.ready.push_back(t);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        let on_idle = s.current.as_ref().is_some_and(|c| c.tid == 0);
+        (from_user || on_idle) && !s.ready.is_empty()
+    };
+    if preempt {
+        schedule();
+    }
+}
+
+/// Picks the next thread and switches to it. Interrupts must be off.
+pub fn schedule() {
+    let (prev, next) = {
+        let mut s = SCHED.lock();
+        let prev = s.current.take().expect("schedule without a current thread");
+        // anything dead that isn't us can go now, its stack is no longer in use
+        s.dead.retain(|t| Arc::ptr_eq(t, &prev));
+
+        match prev.state() {
+            State::Running => {
+                prev.set_state(State::Ready);
+                if prev.tid != 0 {
+                    s.ready.push_back(prev.clone());
+                }
+            }
+            State::Dead => s.dead.push(prev.clone()),
+            State::Ready | State::Blocked => {}
+        }
+
+        let next = loop {
+            match s.ready.pop_front() {
+                Some(t) if t.process.as_ref().is_some_and(|p| p.exiting.load(Ordering::Relaxed)) => {
+                    // a sibling called exit_group, this one just quietly goes away
+                    reap_thread(&t);
+                    s.dead.push(t);
+                }
+                Some(t) => break t,
+                None => break s.idle.clone().unwrap(),
+            }
+        };
+        next.set_state(State::Running);
+        s.current = Some(next.clone());
+        (prev, next)
+    };
+
+    if Arc::ptr_eq(&prev, &next) {
+        return;
+    }
+    let old = prev.ctx();
+    let new = next.ctx();
+    let new_cr3 = next.process.as_ref().map(|p| p.vm.lock().pml4());
+    let prev_cr3 = prev.process.as_ref().map(|p| p.vm.lock().pml4());
+    if let Some(ks) = &next.kstack {
+        percpu::set_kernel_stack(ks.top);
+    }
+    // the Arcs in the scheduler keep both threads alive across the switch
+    drop(prev);
+    drop(next);
+
+    unsafe {
+        (*old).fpu.save();
+        (*new).fpu.restore();
+        FsBase::write(VirtAddr::new((*new).fs_base));
+        // kernel threads run on the boot page table, so a dying process's tables can be freed
+        let cr3 = new_cr3.unwrap_or(crate::mm::kernel_pml4());
+        if new_cr3 != prev_cr3 {
+            load_cr3(cr3);
+        }
+        context_switch(&raw mut (*old).rsp, (*new).rsp);
+    }
+}
+
+unsafe fn load_cr3(phys: u64) {
+    unsafe { core::arch::asm!("mov cr3, {}", in(reg) phys, options(nostack, preserves_flags)) };
+}
+
+/// Ends the calling thread. Never returns.
+pub fn exit_current(code: i32) -> ! {
+    let me = current();
+    if let Some(p) = &me.process {
+        if !p.exiting.load(Ordering::Relaxed) {
+            p.exit_code.store(code, Ordering::Relaxed);
+        }
+    }
+    crate::linux::thread_exit_hook(&me);
+    reap_thread(&me);
+    me.set_state(State::Dead);
+    drop(me);
+    schedule();
+    unreachable!("dead thread got scheduled");
+}
+
+/// Ends every thread in the calling process.
+pub fn exit_group(code: i32) -> ! {
+    if let Some(p) = current_process() {
+        p.exit_code.store(code, Ordering::Relaxed);
+        p.exiting.store(true, Ordering::Relaxed);
+    }
+    exit_current(code);
+}
+
+/// Bookkeeping for a thread that's done, whether it exited itself or was culled.
+fn reap_thread(t: &Arc<Thread>) {
+    let Some(p) = &t.process else { return };
+    if p.live_threads.fetch_sub(1, Ordering::Relaxed) == 1 {
+        let code = p.exit_code.load(Ordering::Relaxed);
+        kprintln!("process {} ({}) exited with {}", p.pid, p.name, code);
+        on_process_exit(p, code);
+    }
+}
+
+fn on_process_exit(p: &Process, code: i32) {
+    #[cfg(feature = "selftest")]
+    if p.pid == crate::selftest::init_pid() {
+        crate::selftest::user_done(code);
+    }
+    let _ = (p, code);
+}

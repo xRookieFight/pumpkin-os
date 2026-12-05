@@ -2,6 +2,7 @@
 
 pub mod frame;
 mod heap;
+pub mod vm;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -16,6 +17,7 @@ use crate::boot::BootInfo;
 pub const PAGE_SIZE: u64 = 4096;
 
 static HHDM: AtomicU64 = AtomicU64::new(0);
+static KERNEL_PML4: AtomicU64 = AtomicU64::new(0);
 
 // MMIO gets its own window instead of hhdm + phys: Limine only maps RAM into the HHDM, and the
 // spot where a device would land there may already sit inside a huge page
@@ -24,6 +26,7 @@ static MMIO_NEXT: AtomicU64 = AtomicU64::new(MMIO_BASE);
 
 pub fn init(info: &BootInfo) {
     HHDM.store(info.hhdm_offset, Ordering::Relaxed);
+    KERNEL_PML4.store(Cr3::read().0.start_address().as_u64(), Ordering::Relaxed);
     // hmm, Limine turns NX on already as far as I can tell, but our MMIO mappings rely on it
     unsafe { Efer::update(|f| f.insert(EferFlags::NO_EXECUTE_ENABLE)) };
 
@@ -31,6 +34,16 @@ pub fn init(info: &BootInfo) {
     heap::init();
     let (free, total) = frame::stats();
     kprintln!("memory: {} MiB free of {} MiB usable", free * 4 / 1024, total * 4 / 1024);
+}
+
+pub fn hhdm() -> u64 {
+    HHDM.load(Ordering::Relaxed)
+}
+
+/// The page table Limine left us. Kernel threads run on it, and new address spaces copy its
+/// upper half.
+pub fn kernel_pml4() -> u64 {
+    KERNEL_PML4.load(Ordering::Relaxed)
 }
 
 pub fn phys_to_virt(phys: u64) -> *mut u8 {
@@ -69,7 +82,7 @@ fn kernel_mapper() -> OffsetPageTable<'static> {
 }
 
 /// Hands zeroed frames to the x86_64 crate's mapper for new page tables.
-struct FrameSource;
+pub(crate) struct FrameSource;
 
 unsafe impl FrameAllocator<Size4KiB> for FrameSource {
     fn allocate_frame(&mut self) -> Option<PhysFrame> {

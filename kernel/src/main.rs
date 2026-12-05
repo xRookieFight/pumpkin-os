@@ -9,9 +9,11 @@ mod log;
 mod arch;
 mod boot;
 mod drivers;
+mod linux;
 mod mm;
 #[cfg(feature = "selftest")]
 mod selftest;
+mod task;
 
 use core::panic::PanicInfo;
 
@@ -29,14 +31,25 @@ extern "C" fn kmain() -> ! {
     arch::init_early();
     mm::init(&info);
     arch::init_late();
+    linux::time::init(info.boot_time);
+    task::init();
 
     #[cfg(feature = "selftest")]
-    selftest::run();
+    selftest::kernel_checks();
 
-    kprintln!("boot done, idling");
-    loop {
-        arch::halt();
+    match boot::module(&info, "init") {
+        Some(image) => match task::spawn("init", image, &["/sbin/init"], &["HOME=/", "TERM=linux"]) {
+            Ok(pid) => {
+                #[cfg(feature = "selftest")]
+                selftest::set_init_pid(pid);
+                kprintln!("started init as pid {pid}");
+            }
+            Err(e) => panic!("can't start init: {e}"),
+        },
+        None => kprintln!("no init module, nothing to run"),
     }
+
+    task::idle_loop();
 }
 
 #[panic_handler]

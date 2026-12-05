@@ -17,10 +17,10 @@ struct Stack([u8; IST_STACK_SIZE]);
 
 static mut DOUBLE_FAULT_STACK: Stack = Stack([0; IST_STACK_SIZE]);
 
-static TSS: Once<TaskStateSegment> = Once::new();
+// static mut because rsp0 changes on every switch to a user thread; only this CPU touches it
+static mut TSS: TaskStateSegment = TaskStateSegment::new();
 static GDT: Once<(GlobalDescriptorTable, Selectors)> = Once::new();
 
-#[allow(dead_code)]
 pub struct Selectors {
     pub kernel_code: SegmentSelector,
     pub kernel_data: SegmentSelector,
@@ -30,12 +30,8 @@ pub struct Selectors {
 }
 
 pub fn init() {
-    let tss = TSS.call_once(|| {
-        let mut tss = TaskStateSegment::new();
-        let top = VirtAddr::from_ptr(&raw const DOUBLE_FAULT_STACK) + IST_STACK_SIZE as u64;
-        tss.interrupt_stack_table[DOUBLE_FAULT_IST as usize] = top;
-        tss
-    });
+    let top = VirtAddr::from_ptr(&raw const DOUBLE_FAULT_STACK) + IST_STACK_SIZE as u64;
+    unsafe { (*(&raw mut TSS)).interrupt_stack_table[DOUBLE_FAULT_IST as usize] = top };
 
     let (gdt, sel) = GDT.call_once(|| {
         let mut gdt = GlobalDescriptorTable::new();
@@ -45,7 +41,7 @@ pub fn init() {
         let kernel_data = gdt.append(Descriptor::kernel_data_segment());
         let user_data = gdt.append(Descriptor::user_data_segment());
         let user_code = gdt.append(Descriptor::user_code_segment());
-        let tss = gdt.append(Descriptor::tss_segment(tss));
+        let tss = gdt.append(unsafe { Descriptor::tss_segment_unchecked(&raw const TSS) });
         (gdt, Selectors { kernel_code, kernel_data, user_data, user_code, tss })
     });
 
@@ -59,7 +55,11 @@ pub fn init() {
     }
 }
 
-#[allow(dead_code)]
+/// Stack the CPU switches to when an interrupt arrives from ring 3.
+pub fn set_kernel_stack(top: u64) {
+    unsafe { (*(&raw mut TSS)).privilege_stack_table[0] = VirtAddr::new(top) };
+}
+
 pub fn selectors() -> &'static Selectors {
     &GDT.get().expect("gdt not initialised").1
 }

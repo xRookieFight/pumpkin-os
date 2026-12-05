@@ -1,10 +1,13 @@
 //! Limine requests and a copy of the answers we care about.
 
+use core::time::Duration;
+
 use limine::BaseRevision;
+use limine::file::File;
 use limine::memory_map::Entry;
 use limine::request::{
-    BootloaderInfoRequest, FramebufferRequest, HhdmRequest, MemoryMapRequest, RequestsEndMarker,
-    RequestsStartMarker, StackSizeRequest,
+    BootloaderInfoRequest, DateAtBootRequest, FramebufferRequest, HhdmRequest, MemoryMapRequest,
+    ModuleRequest, RequestsEndMarker, RequestsStartMarker, StackSizeRequest,
 };
 
 #[used]
@@ -32,6 +35,14 @@ static FRAMEBUFFER: FramebufferRequest = FramebufferRequest::new();
 static BOOTLOADER: BootloaderInfoRequest = BootloaderInfoRequest::new();
 
 #[used]
+#[unsafe(link_section = ".limine_requests")]
+static MODULES: ModuleRequest = ModuleRequest::new();
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static DATE: DateAtBootRequest = DateAtBootRequest::new();
+
+#[used]
 #[unsafe(link_section = ".limine_requests_start")]
 static _START: RequestsStartMarker = RequestsStartMarker::new();
 
@@ -53,6 +64,15 @@ pub struct BootInfo {
     pub memory_map: &'static [&'static Entry],
     pub framebuffer: Option<Framebuffer>,
     pub bootloader: &'static str,
+    pub modules: &'static [&'static File],
+    /// Wall clock time at boot, since the unix epoch.
+    pub boot_time: Duration,
+}
+
+/// Finds a boot module by the name given in limine.conf's module_string.
+pub fn module(info: &BootInfo, name: &str) -> Option<&'static [u8]> {
+    let f = info.modules.iter().find(|m| m.string().to_bytes() == name.as_bytes())?;
+    Some(unsafe { core::slice::from_raw_parts(f.addr(), f.size() as usize) })
 }
 
 /// Collects the Limine responses. Panics if a response we can't live without is missing.
@@ -73,5 +93,7 @@ pub fn info() -> BootInfo {
         memory_map: MEMORY_MAP.get_response().expect("no memory map response").entries(),
         framebuffer,
         bootloader: BOOTLOADER.get_response().map_or("unknown", |r| r.name()),
+        modules: MODULES.get_response().map_or(&[], |r| r.modules()),
+        boot_time: DATE.get_response().map_or(Duration::ZERO, |r| r.timestamp()),
     }
 }

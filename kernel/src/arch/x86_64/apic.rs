@@ -7,7 +7,7 @@ use x86_64::registers::model_specific::Msr;
 
 use super::trap::{VEC_SPURIOUS, VEC_TIMER};
 
-pub const HZ: u64 = 100;
+pub const HZ: u64 = 1000;
 
 const IA32_APIC_BASE: u32 = 0x1b;
 
@@ -24,6 +24,8 @@ const LVT_MASKED: u32 = 1 << 16;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static TICKS: AtomicU64 = AtomicU64::new(0);
+static TSC_PER_MS: AtomicU64 = AtomicU64::new(0);
+static TSC_BOOT: AtomicU64 = AtomicU64::new(0);
 
 pub fn init() {
     let phys = unsafe { Msr::new(IA32_APIC_BASE).read() } & !0xfff;
@@ -38,7 +40,12 @@ pub fn init() {
     write(REG_LVT_TIMER, VEC_TIMER as u32 | LVT_PERIODIC);
     write(REG_TIMER_INIT, per_ms * (1000 / HZ) as u32);
 
-    kprintln!("lapic id {} at {phys:#x}, timer {} ticks/ms, {HZ} Hz", read(REG_ID) >> 24, per_ms);
+    kprintln!(
+        "lapic id {} at {phys:#x}, timer {} ticks/ms, {HZ} Hz, tsc {} MHz",
+        read(REG_ID) >> 24,
+        per_ms,
+        TSC_PER_MS.load(Ordering::Relaxed) / 1000
+    );
 }
 
 pub fn eoi() {
@@ -79,13 +86,29 @@ fn calibrate() -> u32 {
 
         write(REG_LVT_TIMER, LVT_MASKED);
         write(REG_TIMER_INIT, u32::MAX);
+        let tsc_start = rdtsc();
         while gate.read() & 0x20 == 0 {
             core::hint::spin_loop();
         }
         let elapsed = u32::MAX - read(REG_TIMER_CURRENT);
+        let tsc_end = rdtsc();
         write(REG_TIMER_INIT, 0);
+
+        TSC_PER_MS.store(((tsc_end - tsc_start) / MS as u64).max(1), Ordering::Relaxed);
+        TSC_BOOT.store(tsc_start, Ordering::Relaxed);
         (elapsed / MS).max(1)
     }
+}
+
+/// Nanoseconds since the timer was calibrated. TSC based, so it's fine grained; assumes an
+/// invariant TSC, which KVM and anything from the last decade give us.
+pub fn monotonic_ns() -> u64 {
+    let delta = rdtsc().wrapping_sub(TSC_BOOT.load(Ordering::Relaxed)) as u128;
+    (delta * 1_000_000 / TSC_PER_MS.load(Ordering::Relaxed) as u128) as u64
+}
+
+fn rdtsc() -> u64 {
+    unsafe { core::arch::x86_64::_rdtsc() }
 }
 
 fn write(reg: usize, v: u32) {

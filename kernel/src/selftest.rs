@@ -1,14 +1,17 @@
-//! Boot self checks for `cargo xtask test`. Each check either passes or panics, and the panic
-//! handler turns a panic into a failing QEMU exit code.
+//! Boot self checks for `cargo xtask test`. Kernel checks run first, then the `init` module
+//! (the user test program) runs and its exit code decides the result. A panic anywhere turns
+//! into a failing QEMU exit code through the panic handler.
 
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::arch::{apic, trap};
 use crate::drivers::qemu::{ExitCode, exit};
 use crate::mm::frame;
 
-pub fn run() {
+static INIT_PID: AtomicU32 = AtomicU32::new(u32::MAX);
+
+pub fn kernel_checks() {
     check("heap", || {
         let v: Vec<u64> = (0..100_000).collect();
         assert_eq!(v.iter().sum::<u64>(), 100_000 * 99_999 / 2);
@@ -34,12 +37,39 @@ pub fn run() {
     check("timer ticks", || {
         let start = apic::ticks();
         while apic::ticks() < start + 10 {
-            crate::arch::halt();
+            crate::arch::idle_wait();
         }
     });
 
-    kprintln!("selftest: all passed");
-    exit(ExitCode::Success);
+    check("monotonic clock", || {
+        let a = apic::monotonic_ns();
+        let start = apic::ticks();
+        while apic::ticks() < start + 50 {
+            crate::arch::idle_wait();
+        }
+        let b = apic::monotonic_ns();
+        // 50 ticks at 1000 Hz is ~50 ms, allow slop for the tick edges
+        assert!((30_000_000..200_000_000).contains(&(b - a)), "drifted: {} ns", b - a);
+    });
+
+    kprintln!("selftest: kernel checks passed, running user tests");
+}
+
+pub fn set_init_pid(pid: u32) {
+    INIT_PID.store(pid, Ordering::Relaxed);
+}
+
+pub fn init_pid() -> u32 {
+    INIT_PID.load(Ordering::Relaxed)
+}
+
+pub fn user_done(code: i32) {
+    if code == 0 {
+        kprintln!("selftest: all passed");
+        exit(ExitCode::Success);
+    }
+    kprintln!("selftest: user tests failed with {code}");
+    exit(ExitCode::Failure);
 }
 
 fn check(name: &str, f: impl FnOnce()) {

@@ -1,0 +1,174 @@
+//! The Linux x86_64 syscall ABI, or the part of it Pumpkin and the shell actually use.
+//! Numbers and struct layouts follow arch/x86/entry/syscalls/syscall_64.tbl.
+
+pub mod errno;
+mod io;
+mod mem;
+pub mod signal;
+pub mod time;
+pub mod uaccess;
+
+use alloc::sync::Arc;
+use alloc::collections::BTreeSet;
+
+use spin::Mutex;
+
+use self::errno::{Errno, SysResult};
+use crate::arch::trap::TrapFrame;
+use crate::task::{self, Thread};
+
+pub fn dispatch(frame: &mut TrapFrame) -> i64 {
+    let a = [frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9];
+    let nr = frame.rax;
+    let r: SysResult = match nr {
+        0 => io::read(a[0], a[1], a[2]),
+        1 => io::write(a[0], a[1], a[2]),
+        7 => io::poll(a[0], a[1], a[2]),
+        9 => mem::mmap(a[0], a[1], a[2], a[3], a[4], a[5]),
+        10 => mem::mprotect(a[0], a[1], a[2]),
+        11 => mem::munmap(a[0], a[1]),
+        12 => mem::brk(a[0]),
+        13 => signal::rt_sigaction(a[0], a[1], a[2], a[3]),
+        14 => signal::rt_sigprocmask(a[0], a[1], a[2], a[3]),
+        16 => io::ioctl(a[0], a[1], a[2]),
+        20 => io::writev(a[0], a[1], a[2]),
+        24 => {
+            task::yield_now();
+            Ok(0)
+        }
+        28 => Ok(0), // madvise: advice taken under consideration
+        35 => time::nanosleep(a[0], a[1]),
+        39 => pid(),
+        60 => task::exit_current((a[0] & 0xff) as i32),
+        63 => uname(a[0]),
+        96 => gettimeofday(a[0]),
+        102 | 104 | 107 | 108 => Ok(0), // getuid, getgid, geteuid, getegid: everyone is root
+        110 => Ok(0),                   // getppid: init has no parent worth naming
+        131 => signal::sigaltstack(a[0], a[1]),
+        158 => arch_prctl(a[0], a[1]),
+        186 => Ok(task::current().tid as u64),
+        201 => time_(a[0]),
+        204 => sched_getaffinity(a[0], a[1], a[2]),
+        218 => set_tid_address(a[0]),
+        228 => time::clock_gettime(a[0], a[1]),
+        229 => time::clock_getres(a[0], a[1]),
+        230 => time::clock_nanosleep(a[0], a[1], a[2], a[3]),
+        231 => task::exit_group((a[0] & 0xff) as i32),
+        302 => prlimit64(a[0], a[1], a[2], a[3]),
+        318 => getrandom(a[0], a[1], a[2]),
+        _ => unimplemented(nr),
+    };
+    match r {
+        Ok(v) => v as i64,
+        Err(e) => -(e.0 as i64),
+    }
+}
+
+/// Logs each unknown syscall number once, so the console doesn't drown in repeats.
+fn unimplemented(nr: u64) -> SysResult {
+    static SEEN: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+    if SEEN.lock().insert(nr) {
+        kprintln!("unimplemented syscall {nr}");
+    }
+    Err(Errno::ENOSYS)
+}
+
+/// Runs in the context of a thread that's exiting: clears its tid word like Linux does, which is
+/// how pthread_join notices the thread is gone.
+pub fn thread_exit_hook(t: &Arc<Thread>) {
+    let addr = t.clear_child_tid.load(core::sync::atomic::Ordering::Relaxed);
+    if addr != 0 {
+        let _ = uaccess::write(addr, 0u32);
+    }
+}
+
+fn pid() -> SysResult {
+    task::current_process().map(|p| p.pid as u64).ok_or(Errno::ESRCH)
+}
+
+fn set_tid_address(addr: u64) -> SysResult {
+    let me = task::current();
+    me.clear_child_tid.store(addr, core::sync::atomic::Ordering::Relaxed);
+    Ok(me.tid as u64)
+}
+
+fn arch_prctl(code: u64, addr: u64) -> SysResult {
+    const ARCH_SET_FS: u64 = 0x1002;
+    const ARCH_GET_FS: u64 = 0x1003;
+    match code {
+        ARCH_SET_FS => {
+            if addr >= crate::mm::vm::USER_END {
+                return Err(Errno::EPERM);
+            }
+            task::current().set_fs_base(addr);
+            Ok(0)
+        }
+        ARCH_GET_FS => {
+            let fs = x86_64::registers::model_specific::FsBase::read().as_u64();
+            uaccess::write(addr, fs)?;
+            Ok(0)
+        }
+        _ => Err(Errno::EINVAL),
+    }
+}
+
+fn uname(buf: u64) -> SysResult {
+    // sysname says Linux on purpose: we implement its ABI, and some code checks for it
+    let fields: [&str; 6] = ["Linux", "pumpkin-os", "6.1.0-pumpkin", "pumpkin-os", "x86_64", "(none)"];
+    let mut out = [0u8; 65 * 6];
+    for (i, f) in fields.iter().enumerate() {
+        out[i * 65..i * 65 + f.len()].copy_from_slice(f.as_bytes());
+    }
+    uaccess::write_bytes(buf, &out)?;
+    Ok(0)
+}
+
+fn gettimeofday(tv: u64) -> SysResult {
+    if tv != 0 {
+        let ns = time::now_ns(0);
+        uaccess::write(tv, [(ns / 1_000_000_000) as i64, ((ns % 1_000_000_000) / 1000) as i64])?;
+    }
+    Ok(0)
+}
+
+fn time_(t: u64) -> SysResult {
+    let secs = time::now_ns(0) / 1_000_000_000;
+    if t != 0 {
+        uaccess::write(t, secs as i64)?;
+    }
+    Ok(secs)
+}
+
+fn sched_getaffinity(_pid: u64, size: u64, mask: u64) -> SysResult {
+    if size < 8 {
+        return Err(Errno::EINVAL);
+    }
+    // one CPU until SMP lands
+    uaccess::write(mask, 1u64)?;
+    Ok(8)
+}
+
+fn prlimit64(_pid: u64, res: u64, new: u64, old: u64) -> SysResult {
+    const RLIMIT_STACK: u64 = 3;
+    const RLIMIT_NOFILE: u64 = 7;
+    const INFINITY: u64 = u64::MAX;
+    if old != 0 {
+        let lim = match res {
+            RLIMIT_STACK => [crate::mm::vm::STACK_SIZE, INFINITY],
+            RLIMIT_NOFILE => [1024, 4096],
+            _ => [INFINITY, INFINITY],
+        };
+        uaccess::write(old, lim)?;
+    }
+    // setting limits is accepted and ignored
+    let _ = new;
+    Ok(0)
+}
+
+fn getrandom(buf: u64, len: u64, _flags: u64) -> SysResult {
+    let len = len.min(1 << 20) as usize;
+    let mut data = alloc::vec![0u8; len];
+    crate::arch::random_bytes(&mut data);
+    uaccess::write_bytes(buf, &data)?;
+    Ok(len as u64)
+}

@@ -15,7 +15,7 @@ Early work. See the roadmap below.
 |---|---|---|
 | M0 | Syscall survey of Pumpkin on the host | in progress |
 | M1 | Boot: Limine, serial, GDT/IDT, paging, heap, timer | done |
-| M2 | Userspace: ELF loader, ring 3, scheduler, threads, SMP | todo |
+| M2 | Userspace: ELF loader, ring 3, scheduler, threads, SMP | in progress |
 | M3 | Linux ABI subset driven by the M0 list | todo |
 | M4 | Drivers: PCI, virtio net/blk/input, framebuffer | todo |
 | M5 | Network: smoltcp, sockets, epoll, DHCP | todo |

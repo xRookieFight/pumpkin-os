@@ -41,6 +41,12 @@ pub struct TrapFrame {
     pub ss: u64,
 }
 
+impl TrapFrame {
+    pub fn from_user(&self) -> bool {
+        self.cs & 3 == 3
+    }
+}
+
 unsafe extern "C" {
     pub fn trap_stubs();
 }
@@ -90,6 +96,8 @@ trap_common:
     movq %rsp, %rdi
     cld
     call trap_dispatch
+    .global trap_return
+trap_return:
     popq %r15
     popq %r14
     popq %r13
@@ -121,6 +129,7 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
         VEC_TIMER => {
             super::apic::on_timer();
             super::apic::eoi();
+            crate::task::on_tick(frame.from_user());
         }
         VEC_SPURIOUS => {}
         VEC_BREAKPOINT => {
@@ -128,7 +137,24 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
         }
         VEC_PAGE_FAULT => {
             let addr = x86_64::registers::control::Cr2::read_raw();
+            if crate::mm::vm::handle_page_fault(addr, frame.error) {
+                return;
+            }
+            if frame.from_user() {
+                kprintln!("segfault at {addr:#x}, rip {:#x}, error {:#x}", frame.rip, frame.error);
+                crate::task::exit_group(128 + 11);
+            }
             panic!("page fault at {addr:#x}, error {:#x}\n{frame:#x?}", frame.error);
+        }
+        v if v < 32 && frame.from_user() => {
+            kprintln!("{} in user code at rip {:#x}", exception_name(v), frame.rip);
+            // close enough to the signal linux would send, nobody catches these yet
+            let sig = match v {
+                0 | 16 | 19 => 8, // SIGFPE
+                6 => 4,           // SIGILL
+                _ => 11,          // SIGSEGV
+            };
+            crate::task::exit_group(128 + sig);
         }
         v if v < 32 => panic!("cpu exception {v} ({})\n{frame:#x?}", exception_name(v)),
         v => {
