@@ -38,6 +38,7 @@ flags:
   --pumpkin   boot straight into build/bin/pumpkin instead of /sbin/init (build, run)
   --server    headless server image, build/pumpkin-os-server.iso: Pumpkin as init, serial
               console, release kernel (build, run, smoke)
+  --nic       network card in QEMU: virtio (default), e1000 or e1000e (run, test, smoke)
   --disk      data disk controller in QEMU: virtio (default), scsi, nvme or sata (run, test, smoke)
   --cmdline   extra kernel arguments baked into the image, e.g. static networking:
               --cmdline \"ip=203.0.113.7/24 gw=203.0.113.1 dns=1.1.1.1\"
@@ -52,6 +53,8 @@ struct Flags {
     cmdline: String,
     /// Which controller the data disk hangs off in QEMU.
     disk: String,
+    /// Which network card QEMU emulates.
+    nic: String,
 }
 
 fn main() -> Result<()> {
@@ -70,6 +73,7 @@ fn main() -> Result<()> {
                 flags.release = true;
             }
             "--cmdline" => flags.cmdline = args.next().context("--cmdline needs a value")?,
+            "--nic" => flags.nic = args.next().context("--nic needs virtio, e1000 or e1000e")?,
             "--disk" => flags.disk = args.next().context("--disk needs virtio, scsi, nvme or sata")?,
             other => bail!("unknown flag {other}\n\n{HELP}"),
         }
@@ -323,7 +327,13 @@ fn qemu(iso: &Path, flags: &Flags) -> Result<Command> {
         .arg("-cdrom")
         .arg(iso)
         .args(["-serial", "stdio"])
-        .args(["-device", "virtio-net-pci,netdev=net0"]);
+        .arg("-device")
+        .arg(format!("{},netdev=net0", match flags.nic.as_str() {
+            "" | "virtio" => "virtio-net-pci",
+            "e1000" => "e1000",
+            "e1000e" => "e1000e",
+            other => bail!("unknown network card {other}, want virtio, e1000 or e1000e"),
+        }));
     if Path::new("/dev/kvm").exists() {
         cmd.args(["-enable-kvm", "-cpu", "host"]);
     }

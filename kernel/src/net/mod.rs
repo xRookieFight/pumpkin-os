@@ -1,4 +1,4 @@
-//! Networking: one virtio-net card, smoltcp on top, DHCP for the address.
+//! Networking: one card, smoltcp on top, DHCP for the address.
 //!
 //! `poll` drives everything. It runs from the timer tick whenever the CPU was in user mode or idle
 //! (so no kernel lock can be held, like a softirq), and right after socket syscalls so sends go out
@@ -6,6 +6,7 @@
 
 pub mod socket;
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -16,23 +17,14 @@ use smoltcp::socket::{dhcpv4, tcp};
 use smoltcp::time::Instant;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpCidr, Ipv4Address, Ipv4Cidr};
 use spin::Mutex;
-use virtio_drivers::device::net::VirtIONet;
-use virtio_drivers::transport::DeviceType;
-use virtio_drivers::transport::pci::PciTransport;
-
-use crate::drivers::virtio::{self, KernelHal};
-
-const QUEUE_SIZE: usize = 64;
-const RX_BUF_LEN: usize = 2048;
+use crate::drivers::nic::Nic;
 
 /// Used until DHCP answers, and if it never does. Matches QEMU's user mode network.
 const FALLBACK_ADDR: Ipv4Cidr = Ipv4Cidr::new(Ipv4Address::new(10, 0, 2, 15), 24);
 const FALLBACK_GW: Ipv4Address = Ipv4Address::new(10, 0, 2, 2);
 
-type Nic = VirtIONet<KernelHal, PciTransport, QUEUE_SIZE>;
-
 pub struct Net {
-    nic: Nic,
+    nic: Box<dyn Nic>,
     pub iface: Interface,
     pub sockets: SocketSet<'static>,
     /// None with a static address.
@@ -86,19 +78,19 @@ impl Settings {
 }
 
 pub fn init(settings: Settings) {
-    let Some(mut nic) = find_nic() else {
-        kprintln!("net: no virtio-net card found, networking is off");
+    let Some(mut nic) = crate::drivers::nic::probe() else {
+        kprintln!("net: no supported network card, networking is off");
         return;
     };
-    let mac = nic.mac_address();
+    let mac = nic.mac();
     let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
     let mut seed = [0u8; 8];
     crate::arch::random_bytes(&mut seed);
     config.random_seed = u64::from_le_bytes(seed);
 
-    let mut iface = Interface::new(config, &mut Device(&mut nic), now());
+    let mut iface = Interface::new(config, &mut Device(&mut *nic), now());
     let mut sockets = SocketSet::new(Vec::new());
-    kprint!("net: virtio-net {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, ", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    kprint!("net: {} {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, ", nic.kind(), mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     let dhcp = match settings.address {
         Some(addr) => {
             kprintln!("static {addr} via {:?}", settings.gateway);
@@ -115,11 +107,6 @@ pub fn init(settings: Settings) {
         }
     };
     *NET.lock() = Some(Net { nic, iface, sockets, dhcp, leased: false, closing: Vec::new() });
-}
-
-fn find_nic() -> Option<Nic> {
-    let transport = virtio::find(DeviceType::Network)?;
-    Nic::new(transport, RX_BUF_LEN).inspect_err(|e| kprintln!("net: virtio-net init failed: {e:?}")).ok()
 }
 
 fn set_address(iface: &mut Interface, cidr: Ipv4Cidr, gw: Option<Ipv4Address>) {
@@ -143,7 +130,7 @@ pub fn poll() {
     let changed = {
         let mut guard = NET.lock();
         let Some(net) = guard.as_mut() else { return };
-        let res = net.iface.poll(now(), &mut Device(&mut net.nic), &mut net.sockets);
+        let res = net.iface.poll(now(), &mut Device(&mut *net.nic), &mut net.sockets);
         net.handle_dhcp();
         net.reap_closed();
         res == PollResult::SocketStateChanged
@@ -215,20 +202,14 @@ fn write_resolv_conf(servers: &[Ipv4Address]) {
 }
 
 /// smoltcp's view of the card.
-struct Device<'n>(&'n mut Nic);
+struct Device<'n>(&'n mut dyn Nic);
 
 impl phy::Device for Device<'_> {
     type RxToken<'a> = RxToken where Self: 'a;
     type TxToken<'a> = TxToken<'a> where Self: 'a;
 
     fn receive(&mut self, _t: Instant) -> Option<(RxToken, TxToken<'_>)> {
-        if !self.0.can_recv() {
-            return None;
-        }
-        let buf = self.0.receive().ok()?;
-        let packet = buf.packet().to_vec();
-        // hand the buffer straight back to the card, we keep our own copy
-        let _ = self.0.recycle_rx_buffer(buf);
+        let packet = self.0.receive()?;
         Some((RxToken(packet), TxToken(&mut *self.0)))
     }
 
@@ -240,7 +221,7 @@ impl phy::Device for Device<'_> {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ethernet;
         caps.max_transmission_unit = 1514;
-        caps.max_burst_size = Some(QUEUE_SIZE / 2);
+        caps.max_burst_size = Some(32);
         caps
     }
 }
@@ -253,15 +234,13 @@ impl phy::RxToken for RxToken {
     }
 }
 
-struct TxToken<'a>(&'a mut Nic);
+struct TxToken<'a>(&'a mut dyn Nic);
 
 impl phy::TxToken for TxToken<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
-        let mut buf = self.0.new_tx_buffer(len);
-        let r = f(buf.packet_mut());
-        if let Err(e) = self.0.send(buf) {
-            kprintln!("net: send failed: {e:?}");
-        }
+        let mut frame = alloc::vec![0u8; len];
+        let r = f(&mut frame);
+        self.0.send(&frame);
         r
     }
 }

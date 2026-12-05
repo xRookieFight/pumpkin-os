@@ -2,6 +2,7 @@ pub mod acpi;
 pub mod block;
 pub mod fb;
 pub mod kbd;
+pub mod nic;
 pub mod pci;
 #[cfg(feature = "selftest")]
 pub mod qemu;
