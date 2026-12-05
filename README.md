@@ -9,23 +9,36 @@ code is involved, the ABI is just the contract.
 
 ## Status
 
-Pumpkin boots and serves players on the pumpkin-os kernel in QEMU and KVM based servers.
-`cargo xtask smoke` boots the real server on a blank disk, gets its status over the network, stops it
-from the console and checks the saved world on the disk. No GUI yet. See the roadmap below.
+Pumpkin boots and serves players on the pumpkin-os kernel in QEMU and KVM based servers, using every
+CPU core. The desktop image boots into pumpkin-shell, a Slint GUI that runs Pumpkin and shows its state,
+console, settings and power controls. `cargo xtask smoke` boots the real server on a blank disk, gets
+its status over the network, drives the GUI with mouse and keyboard (typing `list` into the console
+page), powers off from the console and checks the saved world on the disk.
 
 | Milestone | What | State |
 |---|---|---|
 | M0 | Syscall survey of Pumpkin on the host | done ([docs/syscalls.md](docs/syscalls.md)) |
 | M1 | Boot: Limine, serial, GDT/IDT, paging, heap, timer | done |
-| M2 | Userspace: ELF loader, ring 3, scheduler, threads, SMP | in progress |
+| M2 | Userspace: ELF loader, ring 3, scheduler, threads, SMP, child processes | done |
 | M3 | Linux ABI subset driven by the M0 list | done for Pumpkin |
-| M4 | Drivers: PCI, virtio net/blk/input, framebuffer | todo |
-| M5 | Network: smoltcp, sockets, epoll, DHCP | done (TCP/UDP v4, QEMU virtio-net) |
-| M6 | Storage: initramfs, tmpfs, FAT32 data disk | done (virtio-blk) |
-| M7 | GUI: pumpkin-shell (Slint, software renderer on /dev/fb0) | todo |
-| M8 | Image and tooling: ISO, QEMU runner, smoke test | in progress |
+| M4 | Drivers: PCI, virtio, framebuffer, PS/2, AHCI, NVMe, e1000, r8169 | done |
+| M5 | Network: smoltcp, sockets, epoll, DHCP | done (TCP/UDP v4) |
+| M6 | Storage: initramfs, tmpfs, FAT32 data disk | done |
+| M7 | GUI: pumpkin-shell (Slint, software renderer on /dev/fb0) | done |
+| M8 | Image and tooling: ISO, QEMU runner, smoke test | done |
 
-First target is QEMU with virtio devices. Real hardware drivers come later.
+What runs where:
+
+* CPUs: x86_64, all cores. User code runs in parallel; kernel code runs under one big lock.
+* Disks: virtio-blk, virtio-scsi, NVMe and AHCI (SATA). The data disk is the first one that is FAT or blank.
+* Network cards: virtio-net, Intel e1000 and e1000e (82540 through I219), Realtek r8169 family.
+* Input: PS/2 keyboard and mouse, virtio keyboards and tablets.
+* Power: ACPI power off and reset.
+
+Everything but the Realtek driver is tested in QEMU (`--disk virtio|scsi|nvme|sata`,
+`--nic virtio|e1000|e1000e` on `test`, `smoke` and `run`). QEMU has no r8169 model, so that driver
+has only been checked against the datasheet. USB input (xHCI) is not there yet, so a real PC needs
+a PS/2 keyboard or a firmware that emulates one.
 
 ## Building
 
@@ -33,7 +46,7 @@ Needs a stable Rust toolchain, `xorriso`, `make`, a C compiler (for Limine's hos
 Building Pumpkin itself needs `podman`.
 
 ```
-cargo xtask build      # build/pumpkin-os.iso
+cargo xtask build      # build/pumpkin-os.iso (add --pumpkin for the desktop with the server in it)
 cargo xtask run        # boot it in QEMU (add --uefi for OVMF)
 cargo xtask test       # headless selftest kernel, exits with pass/fail
 cargo xtask pumpkin    # static musl Pumpkin at the pinned commit, build/bin/pumpkin
@@ -41,7 +54,8 @@ cargo xtask smoke      # boot Pumpkin headless and check it answers a Server Lis
 ```
 
 To play on it: `cargo xtask pumpkin`, then `cargo xtask run --release --pumpkin` and join
-`localhost:25565` from a Minecraft client on the host.
+`localhost:25565` from a Minecraft client on the host. The QEMU window shows the desktop: the
+dashboard, the server console (type commands there), the config editor and power off.
 
 ## Running on a server
 
@@ -57,8 +71,8 @@ cargo xtask run --server       # try it locally, your terminal is the serial con
 
 What the server needs:
 
-* A KVM based VM (Proxmox, libvirt, most VPS hosts) with a virtio network card and a virtio-blk disk.
-  BIOS and UEFI both boot.
+* A KVM based VM (Proxmox, libvirt, most VPS hosts) or a PC. Any of the disks and network cards
+  listed above works; BIOS and UEFI both boot, and every core is used.
 * A second, blank disk for the data. On first boot it is formatted FAT32 and mounted at /data, which
   holds the world, config and logs. Since it is plain FAT you can take it out and read it anywhere. A
   disk that already holds something other than FAT is never touched; Pumpkin then runs from RAM.
@@ -69,11 +83,11 @@ What the server needs:
   ```
 
   or in a network.conf at the root of the data disk, with the same keys one per line.
-* Type `stop` on the console to shut down: Pumpkin saves the world and the disk is unmounted cleanly.
-  Then it is safe to power the VM off.
+* Type `stop` on the console to shut down: Pumpkin saves the world, the disk is unmounted cleanly
+  and the machine powers itself off through ACPI.
 
-Not there yet: virtio-scsi, NVMe and AHCI disks, Intel and Realtek NICs, more than one CPU core, and
-ACPI power off.
+The desktop image takes console commands over serial as well: `poweroff` and `reboot` save the world
+and shut down, anything else goes to Pumpkin.
 
 ## Layout
 
