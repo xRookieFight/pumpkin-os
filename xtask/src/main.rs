@@ -30,6 +30,7 @@ commands:
   run       build, then boot the ISO in QEMU
   test      boot a selftest kernel headless and check it passes
   pumpkin   build the pinned Pumpkin server as a static musl binary (needs podman)
+  smoke     boot Pumpkin headless and check it answers a Server List Ping
 
 flags:
   --release   optimised kernel
@@ -37,7 +38,7 @@ flags:
   --pumpkin   boot straight into build/bin/pumpkin instead of /sbin/init (build, run)
 ";
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Flags {
     release: bool,
     uefi: bool,
@@ -62,6 +63,7 @@ fn main() -> Result<()> {
         "run" => run(&flags),
         "test" => test(&flags),
         "pumpkin" => build_pumpkin().map(|_| ()),
+        "smoke" => smoke(&flags),
         "help" | "-h" | "--help" => {
             print!("{HELP}");
             Ok(())
@@ -371,6 +373,97 @@ fn echo_roundtrip(port: u16) -> Result<()> {
     Ok(())
 }
 
+/// Boots the real server and plays a Minecraft client just far enough to get the status JSON.
+fn smoke(flags: &Flags) -> Result<()> {
+    let flags = Flags { pumpkin: true, ..*flags };
+    let iso = build_iso(&flags, false)?;
+    let host_port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let mut child = qemu(&iso, &flags)?
+        .args(["-display", "none"])
+        .arg("-netdev")
+        .arg(format!("user,id=net0,hostfwd=tcp:127.0.0.1:{host_port}-:25565"))
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            println!("{line}");
+            if line.contains("Server is now running") {
+                let _ = tx.send(());
+            }
+        }
+    });
+    let result = (|| -> Result<()> {
+        rx.recv_timeout(Duration::from_secs(120)).context("Pumpkin never said it was running")?;
+        let status = server_list_ping(host_port)?;
+        if !status.contains("\"version\"") {
+            bail!("odd status reply: {status}");
+        }
+        println!("xtask: status reply {status:.120}...");
+        Ok(())
+    })();
+    child.kill()?;
+    child.wait()?;
+    result?;
+    println!("smoke test passed");
+    Ok(())
+}
+
+/// Handshake with next state = status, then a status request. Returns the JSON.
+fn server_list_ping(port: u16) -> Result<String> {
+    fn varint(mut n: u32, out: &mut Vec<u8>) {
+        loop {
+            let b = (n & 0x7f) as u8;
+            n >>= 7;
+            out.push(if n != 0 { b | 0x80 } else { b });
+            if n == 0 {
+                break;
+            }
+        }
+    }
+    fn packet(body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        varint(body.len() as u32, &mut out);
+        out.extend_from_slice(body);
+        out
+    }
+    fn read_varint(r: &mut impl Read) -> Result<u32> {
+        let mut n = 0;
+        for i in 0..5 {
+            let mut b = [0];
+            r.read_exact(&mut b)?;
+            n |= u32::from(b[0] & 0x7f) << (7 * i);
+            if b[0] & 0x80 == 0 {
+                return Ok(n);
+            }
+        }
+        bail!("varint too long")
+    }
+
+    let mut s = TcpStream::connect(("127.0.0.1", port))?;
+    s.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let mut hs = vec![0x00];
+    // protocol version doesn't matter for status, any server answers
+    varint(767, &mut hs);
+    varint(9, &mut hs);
+    hs.extend_from_slice(b"localhost");
+    hs.extend_from_slice(&25565u16.to_be_bytes());
+    varint(1, &mut hs);
+    s.write_all(&packet(&hs))?;
+    s.write_all(&packet(&[0x00]))?;
+
+    let len = read_varint(&mut s)? as usize;
+    let mut body = vec![0; len];
+    s.read_exact(&mut body)?;
+    let mut r = &body[..];
+    if read_varint(&mut r)? != 0 {
+        bail!("expected a status response packet");
+    }
+    let json_len = read_varint(&mut r)? as usize;
+    Ok(String::from_utf8_lossy(r.get(..json_len).context("status JSON cut short")?).into_owned())
+}
+
 /// Builds Pumpkin inside an Alpine container. Alpine is musl native, so the C bits (ring, zstd)
 /// build without a cross toolchain on the host and the result is fully static.
 fn build_pumpkin() -> Result<PathBuf> {
@@ -392,7 +485,8 @@ fn build_pumpkin() -> Result<PathBuf> {
     let out = build_dir().join("bin");
     fs::create_dir_all(&out)?;
     let bin = out.join("pumpkin");
-    fs::copy(src.join("target/release/pumpkin"), &bin)?;
+    // debug info is most of the 140 MiB and the whole file goes into the initramfs
+    quiet(Command::new("strip").arg("-o").arg(&bin).arg(src.join("target/release/pumpkin")))?;
     println!("built {}", bin.display());
     Ok(bin)
 }
