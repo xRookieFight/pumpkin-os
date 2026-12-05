@@ -9,7 +9,7 @@ mod exec;
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -42,6 +42,8 @@ pub struct Process {
     exiting: AtomicBool,
     exit_code: AtomicI32,
     live_threads: AtomicUsize,
+    /// Every thread ever started in this process, so exit_group can find the blocked ones.
+    threads: Mutex<Vec<Weak<Thread>>>,
 }
 
 impl Process {
@@ -58,6 +60,7 @@ impl Process {
             exiting: AtomicBool::new(false),
             exit_code: AtomicI32::new(0),
             live_threads: AtomicUsize::new(0),
+            threads: Mutex::new(Vec::new()),
         })
     }
 
@@ -220,16 +223,21 @@ pub fn new_user_thread(process: Arc<Process>, frame: &crate::arch::trap::TrapFra
 
     process.live_threads.fetch_add(1, Ordering::Relaxed);
     let tid = if process.live_threads.load(Ordering::Relaxed) == 1 { process.pid } else { alloc_id() };
-    Arc::new(Thread {
+    let threads = &process.threads;
+    let t = Arc::new(Thread {
         tid,
-        process: Some(process),
+        process: Some(process.clone()),
         kstack: Some(kstack),
         state: AtomicU8::new(State::Ready as u8),
         clear_child_tid: AtomicU64::new(0),
         wait_seq: AtomicU64::new(0),
         woke_by_timeout: AtomicBool::new(false),
         ctx: UnsafeCell::new(Context { rsp, fs_base, fpu: FpuState::new() }),
-    })
+    });
+    let mut list = threads.lock();
+    list.retain(|w| w.strong_count() > 0);
+    list.push(Arc::downgrade(&t));
+    t
 }
 
 pub fn make_ready(t: Arc<Thread>) {
@@ -376,17 +384,7 @@ pub fn schedule() {
             State::Ready | State::Blocked => {}
         }
 
-        let next = loop {
-            match s.ready.pop_front() {
-                Some(t) if t.process.as_ref().is_some_and(|p| p.exiting.load(Ordering::Relaxed)) => {
-                    // a sibling called exit_group, this one just quietly goes away
-                    reap_thread(&t);
-                    s.dead.push(t);
-                }
-                Some(t) => break t,
-                None => break s.idle.clone().unwrap(),
-            }
-        };
+        let next = s.ready.pop_front().unwrap_or_else(|| s.idle.clone().unwrap());
         next.set_state(State::Running);
         s.current = Some(next.clone());
         (prev, next)
@@ -444,6 +442,31 @@ pub fn exit_group(code: i32) -> ! {
     if let Some(p) = current_process() {
         p.exit_code.store(code, Ordering::Relaxed);
         p.exiting.store(true, Ordering::Relaxed);
+        // one CPU and we're running, so every sibling is either queued or asleep somewhere. Take
+        // them all off the scheduler now; whatever their kernel stacks still reference leaks,
+        // the process is going away regardless. Reaping happens after SCHED is released since
+        // the last reap closes files, and closing a socket wakes waiters.
+        let me = current();
+        let siblings: Vec<Arc<Thread>> = p
+            .threads
+            .lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|t| !Arc::ptr_eq(t, &me) && t.state() != State::Dead)
+            .collect();
+        {
+            let mut s = SCHED.lock();
+            s.ready.retain(|t| t.process.as_ref().is_none_or(|tp| !Arc::ptr_eq(tp, &p)));
+            s.sleepers.retain(|(_, t, _)| t.process.as_ref().is_none_or(|tp| !Arc::ptr_eq(tp, &p)));
+            for t in &siblings {
+                t.set_state(State::Dead);
+                s.dead.push(t.clone());
+            }
+        }
+        drop(me);
+        for t in &siblings {
+            reap_thread(t);
+        }
     }
     exit_current(code);
 }
@@ -463,6 +486,11 @@ fn reap_thread(t: &Arc<Thread>) {
 }
 
 fn on_process_exit(p: &Process, code: i32) {
+    if p.pid == 1 {
+        // init is the server; when it stops there's nothing left to do but leave the disk clean
+        crate::fs::shutdown();
+        kprintln!("init is gone, safe to power off");
+    }
     #[cfg(feature = "selftest")]
     if p.pid == crate::selftest::init_pid() {
         crate::selftest::user_done(code);
