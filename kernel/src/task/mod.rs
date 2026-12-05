@@ -331,6 +331,11 @@ pub fn yield_now() {
 
 /// Timer hook. Wakes sleepers and, if we interrupted user code or idle, rotates the run queue.
 pub fn on_tick(from_user: bool) {
+    let on_idle = SCHED.lock().current.as_ref().is_some_and(|c| c.tid == 0);
+    if from_user || on_idle {
+        // nothing in the kernel is mid flight here, so this is the spot for deferred work
+        crate::net::poll();
+    }
     let now = apic::monotonic_ns();
     let preempt = {
         let mut s = SCHED.lock();

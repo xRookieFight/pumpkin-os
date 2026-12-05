@@ -9,3 +9,6 @@ publish = false
 [[bin]]
 name = "usertest"
 test = false
+
+[dependencies]
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "io-util", "macros", "signal", "sync"] }

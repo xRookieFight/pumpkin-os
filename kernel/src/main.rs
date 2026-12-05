@@ -12,6 +12,7 @@ mod drivers;
 mod fs;
 mod linux;
 mod mm;
+mod net;
 #[cfg(feature = "selftest")]
 mod selftest;
 mod task;
@@ -39,6 +40,7 @@ extern "C" fn kmain() -> ! {
     selftest::kernel_checks();
 
     fs::init(boot::module(&info, "initramfs"));
+    net::init();
     match task::spawn_path("/sbin/init", &["/sbin/init"], &["HOME=/", "TERM=linux", "PATH=/bin:/sbin"]) {
         Ok(pid) => {
             #[cfg(feature = "selftest")]

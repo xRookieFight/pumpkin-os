@@ -1,11 +1,13 @@
 //! The Linux x86_64 syscall ABI, or the part of it Pumpkin and the shell actually use.
 //! Numbers and struct layouts follow arch/x86/entry/syscalls/syscall_64.tbl.
 
+pub mod epoll;
 pub mod errno;
 mod fs;
 mod futex;
 mod io;
 mod mem;
+mod net;
 pub mod signal;
 mod thread;
 pub mod time;
@@ -57,6 +59,21 @@ pub fn dispatch(frame: &mut TrapFrame) -> i64 {
         33 => io::dup2(a[0], a[1]),
         35 => time::nanosleep(a[0], a[1]),
         39 => pid(),
+        41 => net::socket(a[0], a[1], a[2]),
+        42 => net::connect(a[0], a[1], a[2]),
+        43 => net::accept4(a[0], a[1], a[2], 0),
+        44 => net::sendto(a[0], a[1], a[2], a[3], a[4], a[5]),
+        45 => net::recvfrom(a[0], a[1], a[2], a[3], a[4], a[5]),
+        46 => net::sendmsg(a[0], a[1], a[2]),
+        47 => net::recvmsg(a[0], a[1], a[2]),
+        48 => net::shutdown(a[0], a[1]),
+        49 => net::bind(a[0], a[1], a[2]),
+        50 => net::listen(a[0], a[1]),
+        51 => net::getsockname(a[0], a[1], a[2]),
+        52 => net::getpeername(a[0], a[1], a[2]),
+        53 => net::socketpair(a[0], a[1], a[2], a[3]),
+        54 => net::setsockopt(a[0], a[1], a[2], a[3], a[4]),
+        55 => net::getsockopt(a[0], a[1], a[2], a[3], a[4]),
         56 => thread::clone(frame, a[0], a[1], a[2], a[3], a[4]),
         60 => task::exit_current((a[0] & 0xff) as i32),
         62 => thread::kill_self(a[1]), // kill(pid, sig): only ourselves exist so far
@@ -83,18 +100,22 @@ pub fn dispatch(frame: &mut TrapFrame) -> i64 {
         131 => signal::sigaltstack(a[0], a[1]),
         137 => fs::statfs(a[0], a[1]),
         138 => fs::statfs(0, a[1]),
+        157 => prctl(a[0], a[1]),
         158 => arch_prctl(a[0], a[1]),
         186 => Ok(task::current().tid as u64),
         200 => thread::kill_self(a[1]), // tkill(tid, sig)
         201 => time_(a[0]),
         202 => futex::futex(a[0], a[1], a[2], a[3], a[4], a[5]),
         204 => sched_getaffinity(a[0], a[1], a[2]),
+        213 => epoll::epoll_create1(0),
         217 => fs::getdents64(a[0], a[1], a[2]),
         218 => set_tid_address(a[0]),
         228 => time::clock_gettime(a[0], a[1]),
         229 => time::clock_getres(a[0], a[1]),
         230 => time::clock_nanosleep(a[0], a[1], a[2], a[3]),
         231 => task::exit_group((a[0] & 0xff) as i32),
+        232 => epoll::epoll_wait(a[0], a[1], a[2], a[3]),
+        233 => epoll::epoll_ctl(a[0], a[1], a[2], a[3]),
         234 => thread::kill_self(a[2]), // tgkill(tgid, tid, sig)
         257 => fs::openat(a[0], a[1], a[2], a[3]),
         258 => fs::mkdirat(a[0], a[1], a[2]),
@@ -108,7 +129,12 @@ pub fn dispatch(frame: &mut TrapFrame) -> i64 {
         271 => io::ppoll(a[0], a[1], a[2], a[3]),
         273 => Ok(0), // set_robust_list: we never need to walk it
         280 => fs::utimensat(a[0], a[1], a[2], a[3]),
+        281 => epoll::epoll_wait(a[0], a[1], a[2], a[3]), // epoll_pwait, mask ignored
+        284 => epoll::eventfd2(a[0], 0),
         285 => fs::fallocate(a[0], a[1], a[2], a[3]),
+        288 => net::accept4(a[0], a[1], a[2], a[3]),
+        290 => epoll::eventfd2(a[0], a[1]),
+        291 => epoll::epoll_create1(a[0]),
         292 => io::dup3(a[0], a[1], a[2]),
         293 => io::pipe2(a[0], a[1]),
         295 => io::preadv(a[0], a[1], a[2], a[3]),
@@ -118,6 +144,7 @@ pub fn dispatch(frame: &mut TrapFrame) -> i64 {
         318 => getrandom(a[0], a[1], a[2]),
         // statx: unimplemented on purpose, std and musl fall back to newfstatat quietly
         332 => Err(Errno::ENOSYS),
+        441 => epoll::epoll_pwait2(a[0], a[1], a[2], a[3]),
         _ => unimplemented(nr),
     };
     match r {
@@ -169,6 +196,20 @@ fn arch_prctl(code: u64, addr: u64) -> SysResult {
         ARCH_GET_FS => {
             let fs = x86_64::registers::model_specific::FsBase::read().as_u64();
             uaccess::write(addr, fs)?;
+            Ok(0)
+        }
+        _ => Err(Errno::EINVAL),
+    }
+}
+
+fn prctl(op: u64, arg: u64) -> SysResult {
+    const PR_SET_NAME: u64 = 15;
+    const PR_GET_NAME: u64 = 16;
+    match op {
+        // thread names are only cosmetic here, tokio and rayon set them on every worker
+        PR_SET_NAME => Ok(0),
+        PR_GET_NAME => {
+            uaccess::write_bytes(arg, b"pumpkin\0")?;
             Ok(0)
         }
         _ => Err(Errno::EINVAL),

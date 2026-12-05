@@ -1,7 +1,9 @@
 //! Build tooling for pumpkin-os. Run `cargo xtask help`.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
@@ -254,7 +256,8 @@ fn qemu(iso: &Path, flags: &Flags) -> Result<Command> {
     cmd.args(["-M", "q35", "-m", "2G", "-smp", "4", "-no-reboot"])
         .arg("-cdrom")
         .arg(iso)
-        .args(["-serial", "stdio"]);
+        .args(["-serial", "stdio"])
+        .args(["-device", "virtio-net-pci,netdev=net0"]);
     if Path::new("/dev/kvm").exists() {
         cmd.args(["-enable-kvm", "-cpu", "host"]);
     }
@@ -269,34 +272,83 @@ fn qemu(iso: &Path, flags: &Flags) -> Result<Command> {
 
 fn run(flags: &Flags) -> Result<()> {
     let iso = build_iso(flags, false)?;
-    sh(&mut qemu(&iso, flags)?)
+    // forward the Minecraft port so a client on the host can join localhost:25565
+    sh(qemu(&iso, flags)?.args(["-netdev", "user,id=net0,hostfwd=tcp::25565-:25565"]))
 }
 
 fn test(flags: &Flags) -> Result<()> {
     let iso = build_iso(flags, true)?;
+    // a free host port for the guest's echo server, so parallel runs don't collide
+    let host_port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
     let mut child = qemu(&iso, flags)?
         .args(["-display", "none"])
+        .arg("-netdev")
+        .arg(format!("user,id=net0,hostfwd=tcp:127.0.0.1:{host_port}-:{USERTEST_ECHO_PORT}"))
         .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
+        .stdout(Stdio::piped())
         .spawn()?;
 
-    let deadline = Instant::now() + Duration::from_secs(60);
+    // echo the serial log and play the host side of the network test when the guest is ready
+    let stdout = child.stdout.take().unwrap();
+    let echo = thread::spawn(move || -> Result<()> {
+        let mut net_result = Err(anyhow::anyhow!("guest never started its echo server"));
+        for line in BufReader::new(stdout).lines() {
+            let line = line?;
+            println!("{line}");
+            if line.contains("echo server listening") {
+                net_result = echo_roundtrip(host_port);
+                if let Err(e) = &net_result {
+                    println!("xtask: host side of the echo test failed: {e:#}");
+                }
+            }
+        }
+        net_result
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(120);
     let status = loop {
         if let Some(s) = child.try_wait()? {
             break s;
         }
         if Instant::now() > deadline {
             child.kill()?;
-            bail!("selftest timed out after 60s");
+            bail!("selftest timed out after 120s");
         }
         thread::sleep(Duration::from_millis(100));
     };
+    let net = echo.join().unwrap();
     match status.code() {
         Some(QEMU_SELFTEST_PASS) => {
+            net.context("network test")?;
             println!("selftest passed");
             Ok(())
         }
         other => bail!("selftest failed, qemu exit code {other:?}"),
     }
+}
+
+const USERTEST_ECHO_PORT: u16 = 7777;
+
+/// Connects to the guest's echo server through QEMU's port forward and checks a round trip.
+fn echo_roundtrip(port: u16) -> Result<()> {
+    let mut s = TcpStream::connect(("127.0.0.1", port))?;
+    s.set_read_timeout(Some(Duration::from_secs(10)))?;
+    // big enough to need several segments and window updates both ways
+    let msg: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let mut w = s.try_clone()?;
+    let to_send = msg.clone();
+    let writer = thread::spawn(move || -> std::io::Result<()> {
+        w.write_all(&to_send)?;
+        w.shutdown(Shutdown::Write)
+    });
+    let mut back = Vec::new();
+    s.read_to_end(&mut back)?;
+    writer.join().unwrap()?;
+    if back != msg {
+        bail!("echo mismatch: sent {} bytes, got {} back", msg.len(), back.len());
+    }
+    println!("xtask: echoed {} bytes through the guest", back.len());
+    Ok(())
 }
 
 /// Builds Pumpkin inside an Alpine container. Alpine is musl native, so the C bits (ring, zstd)

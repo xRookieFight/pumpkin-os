@@ -27,6 +27,7 @@ pub enum Kind {
     Symlink,
     CharDev,
     Fifo,
+    Socket,
 }
 
 impl Kind {
@@ -38,6 +39,7 @@ impl Kind {
             Kind::Symlink => 0o120000,
             Kind::CharDev => 0o020000,
             Kind::Fifo => 0o010000,
+            Kind::Socket => 0o140000,
         }
     }
 
@@ -49,6 +51,7 @@ impl Kind {
             Kind::Dir => 4,
             Kind::File => 8,
             Kind::Symlink => 10,
+            Kind::Socket => 12,
         }
     }
 }

@@ -54,6 +54,11 @@ pub trait File: Send + Sync {
     fn ready(&self) -> Ready {
         Ready { read: true, write: true, ..Ready::default() }
     }
+    /// Changes whenever something happened on the file (data in, space freed, peer gone).
+    /// Edge triggered epoll uses it to re-report a readiness that never visibly dropped.
+    fn event_count(&self) -> u64 {
+        0
+    }
     /// The inode behind this file, if any (fchdir, ftruncate, getdents).
     fn inode(&self) -> Option<Arc<dyn Inode>> {
         None
@@ -64,6 +69,12 @@ pub trait File: Send + Sync {
     }
     fn getdents(&self) -> FsResult<Vec<super::DirEntry>> {
         Err(Errno::ENOTDIR)
+    }
+    fn as_socket(&self) -> Option<&dyn crate::net::socket::Socket> {
+        None
+    }
+    fn as_epoll(&self) -> Option<&crate::linux::epoll::Epoll> {
+        None
     }
 }
 

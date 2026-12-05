@@ -16,9 +16,9 @@ Early work. See the roadmap below.
 | M0 | Syscall survey of Pumpkin on the host | in progress |
 | M1 | Boot: Limine, serial, GDT/IDT, paging, heap, timer | done |
 | M2 | Userspace: ELF loader, ring 3, scheduler, threads, SMP | in progress |
-| M3 | Linux ABI subset driven by the M0 list | todo |
+| M3 | Linux ABI subset driven by the M0 list | in progress |
 | M4 | Drivers: PCI, virtio net/blk/input, framebuffer | todo |
-| M5 | Network: smoltcp, sockets, epoll, DHCP | todo |
+| M5 | Network: smoltcp, sockets, epoll, DHCP | done (TCP/UDP v4, QEMU virtio-net) |
 | M6 | Storage: initramfs, tmpfs, FAT32 data disk | todo |
 | M7 | GUI: pumpkin-shell (Slint, software renderer on /dev/fb0) | todo |
 | M8 | Image and tooling: ISO, QEMU runner, smoke test | todo |

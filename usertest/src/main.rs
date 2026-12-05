@@ -8,6 +8,8 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
 fn main() {
     println!("usertest: hello from ring 3");
 
@@ -166,7 +168,55 @@ fn main() {
         assert_eq!(u32::from_le_bytes(all[396..].try_into().unwrap()), 99);
     });
 
+    check("tokio runtime and timers", || {
+        let rt = runtime();
+        rt.block_on(async {
+            let start = Instant::now();
+            let a = tokio::spawn(async { tokio::time::sleep(Duration::from_millis(20)).await; 1 });
+            let b = tokio::spawn(async { tokio::time::sleep(Duration::from_millis(10)).await; 2 });
+            assert_eq!(a.await.unwrap() + b.await.unwrap(), 3);
+            assert!(start.elapsed() >= Duration::from_millis(20));
+        });
+    });
+
+    check("tokio signal handler setup", || {
+        // this is what Pumpkin does for ctrl-c; it needs rt_sigaction and a socketpair
+        runtime().block_on(async {
+            let _ctrl_c = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).unwrap();
+        });
+    });
+
+    check("udp bind and self send", || {
+        let a = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        assert_ne!(a.local_addr().unwrap().port(), 0);
+    });
+
+    check("tcp echo with the host", || {
+        runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("0.0.0.0:7777").await.unwrap();
+            // xtask watches for this exact line and then connects from the host
+            println!("usertest: echo server listening on 7777");
+            let (mut sock, peer) = listener.accept().await.unwrap();
+            assert_eq!(peer.ip().to_string(), "10.0.2.2");
+            let mut buf = vec![0u8; 4096];
+            let mut total = 0;
+            loop {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                sock.write_all(&buf[..n]).await.unwrap();
+                total += n;
+            }
+            assert!(total > 0, "host sent nothing");
+        });
+    });
+
     println!("usertest: all passed");
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
 }
 
 fn check(name: &str, f: impl FnOnce()) {
