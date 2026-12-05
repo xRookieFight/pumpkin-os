@@ -2,9 +2,11 @@
 //! Numbers and struct layouts follow arch/x86/entry/syscalls/syscall_64.tbl.
 
 pub mod errno;
+mod futex;
 mod io;
 mod mem;
 pub mod signal;
+mod thread;
 pub mod time;
 pub mod uaccess;
 
@@ -39,14 +41,18 @@ pub fn dispatch(frame: &mut TrapFrame) -> i64 {
         28 => Ok(0), // madvise: advice taken under consideration
         35 => time::nanosleep(a[0], a[1]),
         39 => pid(),
+        56 => thread::clone(frame, a[0], a[1], a[2], a[3], a[4]),
         60 => task::exit_current((a[0] & 0xff) as i32),
         63 => uname(a[0]),
         96 => gettimeofday(a[0]),
         102 | 104 | 107 | 108 => Ok(0), // getuid, getgid, geteuid, getegid: everyone is root
+        62 => thread::kill_self(a[1]),  // kill(pid, sig): only ourselves exist so far
         110 => Ok(0),                   // getppid: init has no parent worth naming
         131 => signal::sigaltstack(a[0], a[1]),
         158 => arch_prctl(a[0], a[1]),
         186 => Ok(task::current().tid as u64),
+        200 => thread::kill_self(a[1]), // tkill(tid, sig)
+        202 => futex::futex(a[0], a[1], a[2], a[3], a[4], a[5]),
         201 => time_(a[0]),
         204 => sched_getaffinity(a[0], a[1], a[2]),
         218 => set_tid_address(a[0]),
@@ -54,6 +60,8 @@ pub fn dispatch(frame: &mut TrapFrame) -> i64 {
         229 => time::clock_getres(a[0], a[1]),
         230 => time::clock_nanosleep(a[0], a[1], a[2], a[3]),
         231 => task::exit_group((a[0] & 0xff) as i32),
+        234 => thread::kill_self(a[2]), // tgkill(tgid, tid, sig)
+        273 => Ok(0),                   // set_robust_list: we never need to walk it
         302 => prlimit64(a[0], a[1], a[2], a[3]),
         318 => getrandom(a[0], a[1], a[2]),
         _ => unimplemented(nr),
@@ -79,6 +87,7 @@ pub fn thread_exit_hook(t: &Arc<Thread>) {
     let addr = t.clear_child_tid.load(core::sync::atomic::Ordering::Relaxed);
     if addr != 0 {
         let _ = uaccess::write(addr, 0u32);
+        futex::wake(addr, 1, u32::MAX);
     }
 }
 

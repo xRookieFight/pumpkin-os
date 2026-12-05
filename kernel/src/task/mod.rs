@@ -68,6 +68,8 @@ pub struct Thread {
     state: AtomicU8,
     /// Where to write 0 and futex wake when this thread exits (set_tid_address / CLONE_CHILD_CLEARTID).
     pub clear_child_tid: AtomicU64,
+    wait_seq: AtomicU64,
+    woke_by_timeout: AtomicBool,
     ctx: UnsafeCell<Context>,
 }
 
@@ -130,8 +132,8 @@ struct Scheduler {
     idle: Option<Arc<Thread>>,
     /// Threads that finished but whose stack may still be in use until we've switched off it.
     dead: Vec<Arc<Thread>>,
-    /// (deadline in monotonic ns, thread)
-    sleepers: Vec<(u64, Arc<Thread>)>,
+    /// (deadline in monotonic ns, thread, which wait of it)
+    sleepers: Vec<(u64, Arc<Thread>, WaitToken)>,
 }
 
 static SCHED: Mutex<Scheduler> = Mutex::new(Scheduler {
@@ -156,6 +158,8 @@ pub fn init() {
         kstack: None,
         state: AtomicU8::new(State::Running as u8),
         clear_child_tid: AtomicU64::new(0),
+        wait_seq: AtomicU64::new(0),
+        woke_by_timeout: AtomicBool::new(false),
         ctx: UnsafeCell::new(Context { rsp: 0, fs_base: 0, fpu: FpuState::new() }),
     });
     let mut s = SCHED.lock();
@@ -180,7 +184,7 @@ pub fn current_process() -> Option<Arc<Process>> {
 }
 
 /// Creates a user thread that will enter ring 3 with exactly `frame` in its registers.
-fn new_user_thread(process: Arc<Process>, frame: &crate::arch::trap::TrapFrame, fs_base: u64) -> Arc<Thread> {
+pub fn new_user_thread(process: Arc<Process>, frame: &crate::arch::trap::TrapFrame, fs_base: u64) -> Arc<Thread> {
     use crate::arch::context::{SWITCH_SLOTS, trap_return};
     use crate::arch::trap::TrapFrame;
 
@@ -203,6 +207,8 @@ fn new_user_thread(process: Arc<Process>, frame: &crate::arch::trap::TrapFrame, 
         kstack: Some(kstack),
         state: AtomicU8::new(State::Ready as u8),
         clear_child_tid: AtomicU64::new(0),
+        wait_seq: AtomicU64::new(0),
+        woke_by_timeout: AtomicBool::new(false),
         ctx: UnsafeCell::new(Context { rsp, fs_base, fpu: FpuState::new() }),
     })
 }
@@ -212,11 +218,53 @@ pub fn make_ready(t: Arc<Thread>) {
     SCHED.lock().ready.push_back(t);
 }
 
-/// Puts the current thread to sleep until someone calls `wake` on it.
-/// Caller must have parked an Arc to the thread somewhere first, or it's gone for good.
-pub fn block_current() {
-    current().set_state(State::Blocked);
+/// One particular wait of one thread. A thread can be registered in several places at once
+/// (a futex queue and the sleeper list, say); whoever wakes it first bumps the thread's wait
+/// counter, which turns every other registration for the same wait into a no-op.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WaitToken(u64);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Wakeup {
+    Woken,
+    TimedOut,
+}
+
+/// Starts a wait for the current thread. Register the returned thread and token wherever the
+/// wakeup will come from, then call `block`.
+pub fn begin_wait() -> (Arc<Thread>, WaitToken) {
+    let me = current();
+    let token = WaitToken(me.wait_seq.load(Ordering::Relaxed));
+    (me, token)
+}
+
+/// Sleeps until `wake` is called with this token or the deadline (monotonic ns) passes.
+pub fn block(token: WaitToken, deadline: Option<u64>) -> Wakeup {
+    let me = current();
+    if let Some(d) = deadline {
+        SCHED.lock().sleepers.push((d, me.clone(), token));
+    }
+    me.set_state(State::Blocked);
+    drop(me);
     schedule();
+    if current().woke_by_timeout.load(Ordering::Relaxed) { Wakeup::TimedOut } else { Wakeup::Woken }
+}
+
+/// Wakes `t` if it's still in the wait that `token` names. Returns whether it did.
+pub fn wake(t: &Arc<Thread>, token: WaitToken) -> bool {
+    let mut s = SCHED.lock();
+    wake_locked(&mut s, t, token, false)
+}
+
+fn wake_locked(s: &mut Scheduler, t: &Arc<Thread>, token: WaitToken, timeout: bool) -> bool {
+    if t.state() != State::Blocked || t.wait_seq.load(Ordering::Relaxed) != token.0 {
+        return false;
+    }
+    t.wait_seq.fetch_add(1, Ordering::Relaxed);
+    t.woke_by_timeout.store(timeout, Ordering::Relaxed);
+    t.set_state(State::Ready);
+    s.ready.push_back(t.clone());
+    true
 }
 
 /// Blocks for at least `ns` nanoseconds.
@@ -228,9 +276,8 @@ pub fn sleep_ns(ns: u64) {
 /// this can run up to a tick late, never early.
 pub fn sleep_until(deadline: u64) {
     while apic::monotonic_ns() < deadline {
-        let me = current();
-        SCHED.lock().sleepers.push((deadline, me));
-        block_current();
+        let (_, token) = begin_wait();
+        block(token, Some(deadline));
     }
 }
 
@@ -246,11 +293,8 @@ pub fn on_tick(from_user: bool) {
         let mut i = 0;
         while i < s.sleepers.len() {
             if s.sleepers[i].0 <= now {
-                let (_, t) = s.sleepers.swap_remove(i);
-                if t.state() == State::Blocked {
-                    t.set_state(State::Ready);
-                    s.ready.push_back(t);
-                }
+                let (_, t, token) = s.sleepers.swap_remove(i);
+                wake_locked(&mut s, &t, token, true);
             } else {
                 i += 1;
             }

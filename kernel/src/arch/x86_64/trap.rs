@@ -14,7 +14,7 @@ pub const VEC_PAGE_FAULT: usize = 14;
 pub const VEC_TIMER: usize = 32;
 pub const VEC_SPURIOUS: usize = 0xff;
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct TrapFrame {
     pub r15: u64,

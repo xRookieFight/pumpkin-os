@@ -2,6 +2,7 @@
 //! layer through plain Rust std, the same way Pumpkin will. Exits 0 if everything held up.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn main() {
@@ -46,6 +47,54 @@ fn main() {
     check("floating point", || {
         let x: f64 = (1..=100).map(|i| (i as f64).sqrt()).sum();
         assert!((x - 671.4629).abs() < 0.001, "got {x}");
+    });
+
+    check("threads and join", || {
+        let handles: Vec<_> = (0..8u64).map(|i| std::thread::spawn(move || (0..=i * 1000).sum::<u64>())).collect();
+        let sums: Vec<u64> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(sums[7], 7000 * 7001 / 2);
+    });
+
+    check("mutex contention", || {
+        let counter = Arc::new(Mutex::new(0u64));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let c = counter.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..10_000 {
+                        *c.lock().unwrap() += 1;
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(*counter.lock().unwrap(), 40_000);
+    });
+
+    check("channels", || {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for i in 0..4 {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(5 * i));
+                tx.send(i).unwrap();
+            });
+        }
+        drop(tx);
+        let mut got: Vec<u64> = rx.iter().collect();
+        got.sort();
+        assert_eq!(got, [0, 1, 2, 3]);
+    });
+
+    check("condvar timeout", || {
+        let pair = (Mutex::new(false), Condvar::new());
+        let start = Instant::now();
+        let guard = pair.0.lock().unwrap();
+        let (_guard, res) = pair.1.wait_timeout(guard, Duration::from_millis(20)).unwrap();
+        assert!(res.timed_out());
+        assert!(start.elapsed() >= Duration::from_millis(20));
     });
 
     println!("usertest: all passed");
