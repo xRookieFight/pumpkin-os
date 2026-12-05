@@ -6,6 +6,7 @@
 
 pub mod socket;
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -34,7 +35,8 @@ pub struct Net {
     nic: Nic,
     pub iface: Interface,
     pub sockets: SocketSet<'static>,
-    dhcp: SocketHandle,
+    /// None with a static address.
+    dhcp: Option<SocketHandle>,
     leased: bool,
     /// TCP sockets whose fd is gone but which are still sending their FIN.
     closing: Vec<SocketHandle>,
@@ -42,7 +44,48 @@ pub struct Net {
 
 pub static NET: Mutex<Option<Net>> = Mutex::new(None);
 
-pub fn init() {
+/// Static addressing for networks without DHCP (plenty of VPS hosts). Comes from the kernel
+/// command line, or from /data/network.conf so it can be edited on the FAT disk from any OS.
+/// Both use the same keys: `ip=203.0.113.7/24 gw=203.0.113.1 dns=1.1.1.1,8.8.8.8`.
+#[derive(Default)]
+pub struct Settings {
+    address: Option<Ipv4Cidr>,
+    gateway: Option<Ipv4Address>,
+    dns: Vec<Ipv4Address>,
+}
+
+impl Settings {
+    pub fn load(boot: &crate::boot::BootInfo) -> Self {
+        let mut file = alloc::vec![0u8; 4096];
+        let text = crate::fs::lookup("/data/network.conf")
+            .and_then(|f| f.read_at(0, &mut file))
+            .map(|n| String::from_utf8_lossy(&file[..n]).into_owned())
+            .unwrap_or_default();
+        let get = |key: &str| {
+            boot.arg(key).map(String::from).or_else(|| {
+                text.lines()
+                    .map(|l| l.split('#').next().unwrap_or("").trim())
+                    .find_map(|l| Some(String::from(l.strip_prefix(key)?.trim_start().strip_prefix('=')?.trim())))
+            })
+        };
+        let mut s = Settings::default();
+        if let Some(ip) = get("ip") {
+            match ip.parse::<Ipv4Cidr>() {
+                Ok(c) => s.address = Some(c),
+                Err(_) => kprintln!("net: can't read ip={ip}, want something like 203.0.113.7/24"),
+            }
+        }
+        if let Some(gw) = get("gw") {
+            s.gateway = gw.parse().inspect_err(|_| kprintln!("net: can't read gw={gw}")).ok();
+        }
+        if let Some(dns) = get("dns") {
+            s.dns = dns.split(',').filter_map(|d| d.trim().parse().ok()).collect();
+        }
+        s
+    }
+}
+
+pub fn init(settings: Settings) {
     let Some(mut nic) = find_nic() else {
         kprintln!("net: no virtio-net card found, networking is off");
         return;
@@ -54,14 +97,23 @@ pub fn init() {
     config.random_seed = u64::from_le_bytes(seed);
 
     let mut iface = Interface::new(config, &mut Device(&mut nic), now());
-    set_address(&mut iface, FALLBACK_ADDR, Some(FALLBACK_GW));
     let mut sockets = SocketSet::new(Vec::new());
-    let dhcp = sockets.add(dhcpv4::Socket::new());
-
-    kprintln!(
-        "net: virtio-net {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, asking DHCP",
-        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-    );
+    kprint!("net: virtio-net {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, ", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    let dhcp = match settings.address {
+        Some(addr) => {
+            kprintln!("static {addr} via {:?}", settings.gateway);
+            set_address(&mut iface, addr, settings.gateway);
+            if !settings.dns.is_empty() {
+                write_resolv_conf(&settings.dns);
+            }
+            None
+        }
+        None => {
+            kprintln!("asking DHCP");
+            set_address(&mut iface, FALLBACK_ADDR, Some(FALLBACK_GW));
+            Some(sockets.add(dhcpv4::Socket::new()))
+        }
+    };
     *NET.lock() = Some(Net { nic, iface, sockets, dhcp, leased: false, closing: Vec::new() });
 }
 
@@ -125,7 +177,8 @@ impl Net {
     }
 
     fn handle_dhcp(&mut self) {
-        let event = self.sockets.get_mut::<dhcpv4::Socket>(self.dhcp).poll();
+        let Some(dhcp) = self.dhcp else { return };
+        let event = self.sockets.get_mut::<dhcpv4::Socket>(dhcp).poll();
         match event {
             Some(dhcpv4::Event::Configured(cfg)) => {
                 kprintln!("net: DHCP gave us {} via {:?}", cfg.address, cfg.router);
@@ -147,7 +200,6 @@ impl Net {
 
 /// musl's resolver reads this, so DNS just works once DHCP told us the servers.
 fn write_resolv_conf(servers: &[Ipv4Address]) {
-    use alloc::string::String;
     use core::fmt::Write;
 
     let mut conf = String::new();

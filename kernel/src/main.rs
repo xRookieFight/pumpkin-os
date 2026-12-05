@@ -40,7 +40,7 @@ extern "C" fn kmain() -> ! {
     selftest::kernel_checks();
 
     fs::init(boot::module(&info, "initramfs"));
-    net::init();
+    net::init(net::Settings::load(&info));
     // init=/bin/pumpkin cwd=/data runs the server directly, handy before the shell exists
     let init = info.arg("init").unwrap_or("/sbin/init");
     let cwd = info.arg("cwd").unwrap_or("/");

@@ -9,9 +9,9 @@ code is involved, the ABI is just the contract.
 
 ## Status
 
-Pumpkin boots and serves players on the pumpkin-os kernel in QEMU: `cargo xtask smoke` starts the
-real server and gets its status over the forwarded port. No GUI and no persistent disk yet, the world
-lives in RAM. See the roadmap below.
+Pumpkin boots and serves players on the pumpkin-os kernel in QEMU and KVM based servers.
+`cargo xtask smoke` boots the real server on a blank disk, gets its status over the network, stops it
+from the console and checks the saved world on the disk. No GUI yet. See the roadmap below.
 
 | Milestone | What | State |
 |---|---|---|
@@ -21,7 +21,7 @@ lives in RAM. See the roadmap below.
 | M3 | Linux ABI subset driven by the M0 list | done for Pumpkin |
 | M4 | Drivers: PCI, virtio net/blk/input, framebuffer | todo |
 | M5 | Network: smoltcp, sockets, epoll, DHCP | done (TCP/UDP v4, QEMU virtio-net) |
-| M6 | Storage: initramfs, tmpfs, FAT32 data disk | in progress (no disk yet) |
+| M6 | Storage: initramfs, tmpfs, FAT32 data disk | done (virtio-blk) |
 | M7 | GUI: pumpkin-shell (Slint, software renderer on /dev/fb0) | todo |
 | M8 | Image and tooling: ISO, QEMU runner, smoke test | in progress |
 
@@ -42,6 +42,38 @@ cargo xtask smoke      # boot Pumpkin headless and check it answers a Server Lis
 
 To play on it: `cargo xtask pumpkin`, then `cargo xtask run --release --pumpkin` and join
 `localhost:25565` from a Minecraft client on the host.
+
+## Running on a server
+
+There are two images. pumpkin-os.iso is the desktop one with the GUI, for a PC with a screen.
+pumpkin-os-server.iso is headless: Pumpkin runs as init, the serial console doubles as the server
+console, and the boot menu shows up on serial too.
+
+```
+cargo xtask pumpkin
+cargo xtask build --server     # build/pumpkin-os-server.iso
+cargo xtask run --server       # try it locally, your terminal is the serial console
+```
+
+What the server needs:
+
+* A KVM based VM (Proxmox, libvirt, most VPS hosts) with a virtio network card and a virtio-blk disk.
+  BIOS and UEFI both boot.
+* A second, blank disk for the data. On first boot it is formatted FAT32 and mounted at /data, which
+  holds the world, config and logs. Since it is plain FAT you can take it out and read it anywhere. A
+  disk that already holds something other than FAT is never touched; Pumpkin then runs from RAM.
+* Networking comes from DHCP. Without DHCP, give a static address either baked into the image:
+
+  ```
+  cargo xtask build --server --cmdline "ip=203.0.113.7/24 gw=203.0.113.1 dns=1.1.1.1"
+  ```
+
+  or in a network.conf at the root of the data disk, with the same keys one per line.
+* Type `stop` on the console to shut down: Pumpkin saves the world and the disk is unmounted cleanly.
+  Then it is safe to power the VM off.
+
+Not there yet: virtio-scsi, NVMe and AHCI disks, Intel and Realtek NICs, more than one CPU core, and
+ACPI power off.
 
 ## Layout
 

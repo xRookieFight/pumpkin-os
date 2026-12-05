@@ -36,24 +36,37 @@ flags:
   --release   optimised kernel
   --uefi      boot QEMU through OVMF instead of SeaBIOS (run, test)
   --pumpkin   boot straight into build/bin/pumpkin instead of /sbin/init (build, run)
+  --server    headless server image, build/pumpkin-os-server.iso: Pumpkin as init, serial
+              console, release kernel (build, run, smoke)
+  --cmdline   extra kernel arguments baked into the image, e.g. static networking:
+              --cmdline \"ip=203.0.113.7/24 gw=203.0.113.1 dns=1.1.1.1\"
 ";
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 struct Flags {
     release: bool,
     uefi: bool,
     pumpkin: bool,
+    server: bool,
+    cmdline: String,
 }
 
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let cmd = args.next().unwrap_or_else(|| "help".into());
     let mut flags = Flags::default();
-    for a in args {
+    while let Some(a) = args.next() {
         match a.as_str() {
             "--release" => flags.release = true,
             "--uefi" => flags.uefi = true,
             "--pumpkin" => flags.pumpkin = true,
+            "--server" => {
+                // a server image is always release and always runs Pumpkin
+                flags.server = true;
+                flags.pumpkin = true;
+                flags.release = true;
+            }
+            "--cmdline" => flags.cmdline = args.next().context("--cmdline needs a value")?,
             other => bail!("unknown flag {other}\n\n{HELP}"),
         }
     }
@@ -96,14 +109,23 @@ fn build_iso(flags: &Flags, selftest: bool) -> Result<PathBuf> {
 
     fs::copy(&kernel, boot.join("kernel"))?;
     fs::write(boot.join("initramfs.cpio"), initramfs(selftest, flags.pumpkin)?)?;
-    let cmdline = if flags.pumpkin { "init=/bin/pumpkin cwd=/data" } else { "" };
-    fs::write(limine_dir.join("limine.conf"), LIMINE_CONF.replace("{cmdline}", cmdline))?;
+    let mut cmdline = String::from(if flags.pumpkin { "init=/bin/pumpkin cwd=/data" } else { "" });
+    if !flags.cmdline.is_empty() {
+        cmdline = format!("{cmdline} {}", flags.cmdline).trim().to_string();
+    }
+    // servers are usually reached over a serial console, so the boot menu goes there too
+    let serial = if flags.server { "serial: yes\n" } else { "" };
+    fs::write(limine_dir.join("limine.conf"), format!("{serial}{}", LIMINE_CONF.replace("{cmdline}", &cmdline)))?;
     for f in ["limine-bios.sys", "limine-bios-cd.bin", "limine-uefi-cd.bin"] {
         fs::copy(limine.join(f), limine_dir.join(f))?;
     }
     fs::copy(limine.join("BOOTX64.EFI"), efi.join("BOOTX64.EFI"))?;
 
-    let name = if selftest { "pumpkin-os-selftest.iso" } else { "pumpkin-os.iso" };
+    let name = match (selftest, flags.server) {
+        (true, _) => "pumpkin-os-selftest.iso",
+        (false, true) => "pumpkin-os-server.iso",
+        (false, false) => "pumpkin-os.iso",
+    };
     let iso = build_dir().join(name);
     quiet(Command::new("xorriso")
         .args(["-as", "mkisofs", "-R", "-r", "-J"])
@@ -313,12 +335,17 @@ fn qemu(iso: &Path, flags: &Flags) -> Result<Command> {
 fn run(flags: &Flags) -> Result<()> {
     let iso = build_iso(flags, false)?;
     // the world and configs live here between runs; it's FAT, loop mount it to poke around
-    let disk = build_dir().join("data.img");
+    let disk = build_dir().join(if flags.server { "server-data.img" } else { "data.img" });
     if !disk.exists() {
         blank_disk(&disk, 4 << 30)?;
     }
+    let mut cmd = qemu(&iso, flags)?;
+    if flags.server {
+        // like a headless box: no screen, the terminal is the serial console
+        cmd.args(["-display", "none"]);
+    }
     // forward the Minecraft port so a client on the host can join localhost:25565
-    sh(qemu(&iso, flags)?.args(data_disk(&disk)).args(["-netdev", "user,id=net0,hostfwd=tcp::25565-:25565"]))
+    sh(cmd.args(data_disk(&disk)).args(["-netdev", "user,id=net0,hostfwd=tcp::25565-:25565"]))
 }
 
 fn test(flags: &Flags) -> Result<()> {
@@ -439,7 +466,7 @@ fn echo_roundtrip(port: u16) -> Result<()> {
 
 /// Boots the real server and plays a Minecraft client just far enough to get the status JSON.
 fn smoke(flags: &Flags) -> Result<()> {
-    let flags = Flags { pumpkin: true, ..*flags };
+    let flags = Flags { pumpkin: true, ..flags.clone() };
     let iso = build_iso(&flags, false)?;
     let host_port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
     let disk = build_dir().join("smoke-data.img");
