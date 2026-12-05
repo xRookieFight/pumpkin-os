@@ -1,7 +1,13 @@
 //! PS/2 keyboard and mouse, polled. The PICs are masked and there's no IOAPIC routing yet, so
 //! the timer tick just checks the controller's output buffer. Scancode set 1 (the controller
-//! translates), US layout. Keys go to the console as bytes, or to /dev/input/event0 as evdev
-//! events while the GUI has it open; the mouse only ever goes to evdev.
+//! translates), US layout.
+//!
+//! Every keyboard, PS/2 or USB, ends up in `key` with a Linux key code. Keys go to the console as
+//! bytes, or to /dev/input/event0 as evdev events while the GUI has it open; mice only ever go
+//! to evdev.
+
+use alloc::collections::VecDeque;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use spin::Mutex;
 use x86_64::instructions::port::Port;
@@ -11,15 +17,17 @@ const STATUS: u16 = 0x64;
 const OUTPUT_FULL: u8 = 1;
 const FROM_MOUSE: u8 = 0x20;
 
-#[derive(Default)]
 struct State {
     shift: bool,
     ctrl: bool,
     caps: bool,
-    extended: bool,
+    /// Bytes typed for the console and not yet picked up by `poll`.
+    typed: VecDeque<u8>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { shift: false, ctrl: false, caps: false, extended: false });
+static STATE: Mutex<State> = Mutex::new(State { shift: false, ctrl: false, caps: false, typed: VecDeque::new() });
+/// The PS/2 E0 prefix came in and the next scancode belongs to it.
+static EXTENDED: AtomicBool = AtomicBool::new(false);
 
 /// Mouse packet being assembled, and the buttons last reported.
 struct Mouse {
@@ -152,14 +160,49 @@ fn evdev_code(code: u8, extended: bool) -> Option<u16> {
 const PLAIN: &[u8; 58] = b"\0\x1b1234567890-=\x08\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
 const SHIFTED: &[u8; 58] = b"\0\x1b!@#$%^&*()_+\x08\tQWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
 
-/// Next byte of typed input, if a key went down since the last call. Ctrl+letter gives the
-/// matching control byte, like a terminal would.
-pub fn poll() -> Option<u8> {
+/// A key changed state on some keyboard: 0 released, 1 pressed, 2 autorepeat (evdev's values).
+/// Ctrl+letter types the matching control byte, like a terminal would.
+pub fn key(code: u16, value: i32) {
+    if super::input::grabbed() {
+        super::input::emit(super::input::EV_KEY, code, value);
+        super::input::sync();
+        return;
+    }
     let mut st = STATE.lock();
-    loop {
+    let down = value != 0;
+    match code {
+        42 | 54 => st.shift = down,
+        29 | 97 => st.ctrl = down,
+        58 if value == 1 => st.caps = !st.caps,
+        96 if down => st.typed.push_back(b'\n'), // keypad enter
+        _ if !down => {}
+        _ => {
+            let Some(&plain) = PLAIN.get(code as usize) else { return };
+            if plain == 0 {
+                return;
+            }
+            let mut b = if st.shift { SHIFTED[code as usize] } else { plain };
+            if st.caps && b.is_ascii_alphabetic() {
+                b ^= 0x20;
+            }
+            if st.ctrl && b.is_ascii_alphabetic() {
+                b = b.to_ascii_lowercase() - b'a' + 1;
+            }
+            st.typed.push_back(b);
+        }
+    }
+}
+
+/// Next byte typed on any keyboard. Drains the PS/2 controller on the way.
+pub fn poll() -> Option<u8> {
+    // the controller's buffer is one byte, so a handful per tick is plenty; the cap keeps a
+    // controller that's gone weird from eating the tick
+    for _ in 0..64 {
         let status: u8 = unsafe { Port::new(STATUS).read() };
-        if status & OUTPUT_FULL == 0 {
-            return None;
+        // hmm, legacy free machines have no 8042 and the port floats to 0xff, which would read
+        // as "always full"
+        if status & OUTPUT_FULL == 0 || status == 0xff {
+            break;
         }
         let code: u8 = unsafe { Port::new(DATA).read() };
         if status & FROM_MOUSE != 0 {
@@ -167,40 +210,13 @@ pub fn poll() -> Option<u8> {
             continue;
         }
         if code == 0xe0 {
-            st.extended = true;
+            EXTENDED.store(true, Ordering::Relaxed);
             continue;
         }
-        let extended = core::mem::take(&mut st.extended);
-        let released = code & 0x80 != 0;
-        let key = code & 0x7f;
-        if super::input::grabbed() {
-            if let Some(c) = evdev_code(key, extended) {
-                super::input::emit(super::input::EV_KEY, c, i32::from(!released));
-                super::input::sync();
-            }
-            continue;
-        }
-        match key {
-            0x2a | 0x36 => st.shift = !released,
-            0x1d => st.ctrl = !released,
-            0x3a if !released => st.caps = !st.caps,
-            // keypad enter is the only extended key worth typing with
-            0x1c if extended && !released => return Some(b'\n'),
-            _ if released || extended => {}
-            _ => {
-                let Some(&plain) = PLAIN.get(key as usize) else { continue };
-                if plain == 0 {
-                    continue;
-                }
-                let mut b = if st.shift { SHIFTED[key as usize] } else { plain };
-                if st.caps && b.is_ascii_alphabetic() {
-                    b ^= 0x20;
-                }
-                if st.ctrl && b.is_ascii_alphabetic() {
-                    b = b.to_ascii_lowercase() - b'a' + 1;
-                }
-                return Some(b);
-            }
+        let extended = EXTENDED.swap(false, Ordering::Relaxed);
+        if let Some(c) = evdev_code(code & 0x7f, extended) {
+            key(c, i32::from(code & 0x80 == 0));
         }
     }
+    STATE.lock().typed.pop_front()
 }
