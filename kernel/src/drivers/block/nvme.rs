@@ -102,19 +102,12 @@ impl Controller {
 
         let q = if admin { &mut self.admin } else { &mut self.io };
         let done: *mut [u32; 4] = q.cq.ptr(q.head as usize * 16);
-        let mut spins: u64 = 0;
-        let status = loop {
-            let c = unsafe { read_volatile(done) };
-            if (c[3] >> 16) & 1 == q.phase as u32 {
-                break c[3] >> 17;
-            }
-            spins += 1;
-            if spins > 2_000_000_000 {
-                kprintln!("nvme: command {:#x} timed out", cmd.opcode);
-                return Err(IoError);
-            }
-            core::hint::spin_loop();
-        };
+        let phase = q.phase as u32;
+        if !crate::drivers::wait_until(30_000, || (unsafe { read_volatile(done) }[3] >> 16) & 1 == phase) {
+            kprintln!("nvme: command {:#x} timed out", cmd.opcode);
+            return Err(IoError);
+        }
+        let status = unsafe { read_volatile(done) }[3] >> 17;
         q.head = (q.head + 1) % DEPTH;
         if q.head == 0 {
             q.phase = !q.phase;
@@ -144,18 +137,12 @@ pub fn probe() -> Vec<Box<dyn BlockDevice>> {
 fn init(regs: *mut u8, n: usize) -> Option<Disk> {
     let cap = unsafe { read_volatile(regs.add(CAP) as *const u64) };
     let doorbell_stride = 4 << ((cap >> 32) & 0xf);
-    // CAP.TO is in 500 ms units; we just spin a generous number of times scaled by it
-    let timeout = ((cap >> 24) & 0xff).max(1) * 50_000_000;
+    // CAP.TO is in 500 ms units
+    let timeout = ((cap >> 24) & 0xff).max(1) * 500;
     let mut ctl = Controller { regs, doorbell_stride, admin: Queue::new(0)?, io: Queue::new(1)? };
 
     let wait_ready = |ctl: &Controller, ready: bool| {
-        for _ in 0..timeout {
-            if (ctl.reg32(CSTS) & 1 != 0) == ready {
-                return true;
-            }
-            core::hint::spin_loop();
-        }
-        false
+        crate::drivers::wait_until(timeout, || (ctl.reg32(CSTS) & 1 != 0) == ready)
     };
     ctl.set32(CC, 0);
     if !wait_ready(&ctl, false) {

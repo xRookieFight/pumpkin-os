@@ -66,13 +66,7 @@ impl Port {
     }
 
     fn wait(&self, off: usize, mask: u32, set: bool) -> bool {
-        for _ in 0..50_000_000u32 {
-            if (self.r(off) & mask != 0) == set {
-                return true;
-            }
-            core::hint::spin_loop();
-        }
-        false
+        crate::drivers::wait_until(1000, || (self.r(off) & mask != 0) == set)
     }
 
     fn start(&self) -> bool {
@@ -131,15 +125,8 @@ impl Port {
 
         self.w(P_IS, u32::MAX);
         self.w(P_CI, 1);
-        for _ in 0..200_000_000u32 {
-            if self.r(P_CI) & 1 == 0 {
-                break;
-            }
-            if self.r(P_IS) & IS_TFES != 0 {
-                return Err(IoError);
-            }
-            core::hint::spin_loop();
-        }
+        // ATA allows a disk to take its time spinning up; 10 s covers that
+        crate::drivers::wait_until(10_000, || self.r(P_CI) & 1 == 0 || self.r(P_IS) & IS_TFES != 0);
         if self.r(P_CI) & 1 != 0 || self.r(P_TFD) & TFD_ERR != 0 {
             return Err(IoError);
         }
