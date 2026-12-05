@@ -166,11 +166,31 @@ pub fn lstat(path: u64, buf: u64) -> SysResult {
 }
 
 /// statfs/fstatfs: one made up tmpfs, big enough that nobody worries about space.
-pub fn statfs(_path: u64, buf: u64) -> SysResult {
+pub fn statfs(path: u64, buf: u64) -> SysResult {
+    let path = resolve(AT_FDCWD as u64, &user_path(path)?, true)?;
+    statfs_for(&path, buf)
+}
+
+pub fn fstatfs(fd: u64, buf: u64) -> SysResult {
+    let f = file(fd)?;
+    let path = String::from(f.file.path().unwrap_or("/"));
+    statfs_for(&path, buf)
+}
+
+/// /data reports the disk, everything else is RAM backed and reports free memory.
+fn statfs_for(path: &str, buf: u64) -> SysResult {
     const TMPFS_MAGIC: i64 = 0x0102_1994;
-    let (free, total) = crate::mm::frame::stats();
+    const MSDOS_SUPER_MAGIC: i64 = 0x4d44;
+    let on_disk = path == "/data" || path.starts_with("/data/");
+    let (magic, free, total) = match crate::fs::fat_space().filter(|_| on_disk) {
+        Some((free, total)) => (MSDOS_SUPER_MAGIC, free / 4096, total / 4096),
+        None => {
+            let (free, total) = crate::mm::frame::stats();
+            (TMPFS_MAGIC, free as u64, total as u64)
+        }
+    };
     let mut s = [0i64; 15];
-    s[0] = TMPFS_MAGIC;
+    s[0] = magic;
     s[1] = 4096;
     s[2] = total as i64;
     s[3] = free as i64;
@@ -276,8 +296,8 @@ pub fn renameat2(olddir: u64, old: u64, newdir: u64, new: u64, flags: u64) -> Sy
             _ => {}
         }
     }
-    dst_parent.link(&dst_name, node)?;
-    src_parent.unlink(&src_name)?;
+    drop(node);
+    src_parent.rename(&src_name, &dst_parent, &dst_name)?;
     Ok(0)
 }
 

@@ -2,9 +2,32 @@
 
 use core::ptr::NonNull;
 
+use virtio_drivers::transport::pci::PciTransport;
+use virtio_drivers::transport::pci::bus::Command;
+use virtio_drivers::transport::{DeviceType, Transport};
 use virtio_drivers::{BufferDirection, Hal, PhysAddr};
 
+use super::pci;
 use crate::mm::{self, frame};
+
+/// The first PCI virtio device of type `ty`, bus mastering on and ready for its driver.
+pub fn find(ty: DeviceType) -> Option<PciTransport> {
+    let mut root = pci::root();
+    for bus in 0..=255u8 {
+        for (df, info) in root.enumerate_bus(bus) {
+            if virtio_drivers::transport::pci::virtio_device_type(&info) != Some(ty) {
+                continue;
+            }
+            root.set_command(df, Command::IO_SPACE | Command::MEMORY_SPACE | Command::BUS_MASTER);
+            match PciTransport::new::<KernelHal, _>(&mut root, df) {
+                Ok(t) if t.device_type() == ty => return Some(t),
+                Ok(_) => {}
+                Err(e) => kprintln!("virtio: {df} looks like a {ty:?} but won't talk: {e:?}"),
+            }
+        }
+    }
+    None
+}
 
 pub struct KernelHal;
 

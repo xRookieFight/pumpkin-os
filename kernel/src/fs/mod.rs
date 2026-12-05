@@ -3,6 +3,7 @@
 
 pub mod cpio;
 mod devfs;
+mod fat;
 pub mod file;
 pub mod pipe;
 mod procfs;
@@ -11,6 +12,7 @@ mod tmpfs;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::any::Any;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use spin::Once;
@@ -19,6 +21,7 @@ use crate::linux::errno::Errno;
 use crate::task::{WaitQueue, Wakeup};
 
 pub use devfs::console;
+pub use fat::space as fat_space;
 pub use file::{File, OpenFile};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -77,7 +80,8 @@ pub struct DirEntry {
 
 pub type FsResult<T> = Result<T, Errno>;
 
-pub trait Inode: Send + Sync {
+// Any so a filesystem can recognise its own inodes (FAT's rename needs the target directory)
+pub trait Inode: Any + Send + Sync {
     fn kind(&self) -> Kind;
     fn metadata(&self) -> Metadata;
 
@@ -102,6 +106,13 @@ pub trait Inode: Send + Sync {
     /// Puts an existing inode under `name`, replacing what was there (rename's second half).
     fn link(&self, _name: &str, _inode: Arc<dyn Inode>) -> FsResult<()> {
         Err(Errno::ENOTDIR)
+    }
+    /// Moves `name` here to `dst_name` in `dst`, replacing what's there. The default is link then
+    /// unlink, which is right for filesystems whose inodes live in memory.
+    fn rename(&self, name: &str, dst: &Arc<dyn Inode>, dst_name: &str) -> FsResult<()> {
+        let node = self.lookup(name)?;
+        dst.link(dst_name, node)?;
+        self.unlink(name)
     }
     /// Removes `name`. Directories must be empty.
     fn unlink(&self, _name: &str) -> FsResult<()> {
@@ -150,6 +161,15 @@ pub fn init(initramfs: Option<&[u8]>) {
             Err(e) => kprintln!("initramfs: unpack failed: {e}"),
         }
     }
+    // without a disk /data stays a tmpfs directory and the world lives in RAM
+    if let Some(data) = fat::mount() {
+        root.link("data", data).unwrap();
+    }
+}
+
+/// Writes everything out and marks the data disk clean. Nothing can touch /data afterwards.
+pub fn shutdown() {
+    fat::unmount();
 }
 
 pub fn root() -> Arc<dyn Inode> {

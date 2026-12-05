@@ -100,7 +100,7 @@ pub fn dispatch(frame: &mut TrapFrame) -> i64 {
         110 => Ok(0),                   // getppid: init has no parent worth naming
         131 => signal::sigaltstack(a[0], a[1]),
         137 => fs::statfs(a[0], a[1]),
-        138 => fs::statfs(0, a[1]),
+        138 => fs::fstatfs(a[0], a[1]),
         157 => prctl(a[0], a[1]),
         158 => arch_prctl(a[0], a[1]),
         186 => Ok(task::current().tid as u64),

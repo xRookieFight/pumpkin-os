@@ -141,6 +141,55 @@ fn main() {
         assert!(!Path::new("/tmp/a").exists());
     });
 
+    check("fat data disk", || {
+        let root = Path::new("/data/world/region");
+        fs::create_dir_all(root).unwrap();
+        // region file names are exactly what 8.3 names can't hold
+        let region = root.join("r.-1.0.mca");
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i % 253) as u8).collect();
+        fs::write(&region, &data).unwrap();
+        assert_eq!(fs::read(&region).unwrap(), data);
+        assert_eq!(fs::metadata(&region).unwrap().len(), 300_000);
+
+        let mut f = fs::OpenOptions::new().write(true).open(&region).unwrap();
+        f.seek(SeekFrom::Start(4096)).unwrap();
+        f.write_all(b"patched").unwrap();
+        f.set_len(400_000).unwrap();
+        drop(f);
+        let back = fs::read(&region).unwrap();
+        assert_eq!(&back[4096..4103], b"patched");
+        assert_eq!(back.len(), 400_000);
+        assert!(back[300_000..].iter().all(|&b| b == 0), "grown tail isn't zero");
+
+        // Pumpkin saves level.dat by writing a new file and renaming it over the old one
+        fs::write("/data/world/level.dat", b"old").unwrap();
+        fs::write("/data/world/level.dat_new", b"new").unwrap();
+        fs::rename("/data/world/level.dat_new", "/data/world/level.dat").unwrap();
+        assert_eq!(fs::read("/data/world/level.dat").unwrap(), b"new");
+        assert!(!Path::new("/data/world/level.dat_new").exists());
+
+        let mut names: Vec<String> =
+            fs::read_dir("/data/world").unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        assert_eq!(names, ["level.dat", "region"]);
+
+        // a file opened before its directory moves keeps working
+        let mut open = fs::File::open(&region).unwrap();
+        fs::rename("/data/world", "/data/world2").unwrap();
+        let mut head = [0u8; 4];
+        open.read_exact(&mut head).unwrap();
+        assert_eq!(head, [0, 1, 2, 3]);
+        assert!(Path::new("/data/world2/region/r.-1.0.mca").exists());
+
+        assert!(fs::rename("/tmp", "/data/tmp").is_err(), "cross filesystem rename worked");
+        fs::remove_dir_all("/data/world2").unwrap();
+        assert!(!Path::new("/data/world2").exists());
+
+        // xtask reads this back from the image after the VM is gone
+        fs::create_dir_all("/data/keep").unwrap();
+        fs::write("/data/keep/persisted file.txt", "pumpkin-os persisted\n").unwrap();
+    });
+
     check("cwd and relative paths", || {
         fs::create_dir("/tmp/work").unwrap();
         std::env::set_current_dir("/tmp/work").unwrap();

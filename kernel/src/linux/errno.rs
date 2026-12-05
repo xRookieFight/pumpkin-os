@@ -24,6 +24,7 @@ impl Errno {
     pub const EINVAL: Self = Self(22);
     pub const EMFILE: Self = Self(24);
     pub const ENOTTY: Self = Self(25);
+    pub const EFBIG: Self = Self(27);
     pub const ENOSPC: Self = Self(28);
     pub const ESPIPE: Self = Self(29);
     pub const EPIPE: Self = Self(32);

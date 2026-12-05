@@ -16,12 +16,10 @@ use smoltcp::time::Instant;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpCidr, Ipv4Address, Ipv4Cidr};
 use spin::Mutex;
 use virtio_drivers::device::net::VirtIONet;
+use virtio_drivers::transport::DeviceType;
 use virtio_drivers::transport::pci::PciTransport;
-use virtio_drivers::transport::pci::bus::Command;
-use virtio_drivers::transport::{DeviceType, Transport};
 
-use crate::drivers::pci;
-use crate::drivers::virtio::KernelHal;
+use crate::drivers::virtio::{self, KernelHal};
 
 const QUEUE_SIZE: usize = 64;
 const RX_BUF_LEN: usize = 2048;
@@ -68,30 +66,8 @@ pub fn init() {
 }
 
 fn find_nic() -> Option<Nic> {
-    let mut root = pci::root();
-    for bus in 0..=255u8 {
-        for (df, info) in root.enumerate_bus(bus) {
-            if virtio_drivers::transport::pci::virtio_device_type(&info) != Some(DeviceType::Network) {
-                continue;
-            }
-            root.set_command(df, Command::IO_SPACE | Command::MEMORY_SPACE | Command::BUS_MASTER);
-            let transport = match PciTransport::new::<KernelHal, _>(&mut root, df) {
-                Ok(t) => t,
-                Err(e) => {
-                    kprintln!("net: {df} looks like virtio-net but won't talk: {e:?}");
-                    continue;
-                }
-            };
-            if transport.device_type() != DeviceType::Network {
-                continue;
-            }
-            match Nic::new(transport, RX_BUF_LEN) {
-                Ok(nic) => return Some(nic),
-                Err(e) => kprintln!("net: virtio-net init failed: {e:?}"),
-            }
-        }
-    }
-    None
+    let transport = virtio::find(DeviceType::Network)?;
+    Nic::new(transport, RX_BUF_LEN).inspect_err(|e| kprintln!("net: virtio-net init failed: {e:?}")).ok()
 }
 
 fn set_address(iface: &mut Interface, cidr: Ipv4Cidr, gw: Option<Ipv4Address>) {

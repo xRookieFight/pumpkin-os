@@ -312,15 +312,24 @@ fn qemu(iso: &Path, flags: &Flags) -> Result<Command> {
 
 fn run(flags: &Flags) -> Result<()> {
     let iso = build_iso(flags, false)?;
+    // the world and configs live here between runs; it's FAT, loop mount it to poke around
+    let disk = build_dir().join("data.img");
+    if !disk.exists() {
+        blank_disk(&disk, 4 << 30)?;
+    }
     // forward the Minecraft port so a client on the host can join localhost:25565
-    sh(qemu(&iso, flags)?.args(["-netdev", "user,id=net0,hostfwd=tcp::25565-:25565"]))
+    sh(qemu(&iso, flags)?.args(data_disk(&disk)).args(["-netdev", "user,id=net0,hostfwd=tcp::25565-:25565"]))
 }
 
 fn test(flags: &Flags) -> Result<()> {
     let iso = build_iso(flags, true)?;
     // a free host port for the guest's echo server, so parallel runs don't collide
     let host_port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    // a blank disk every run, so the kernel's format path gets exercised too
+    let disk = build_dir().join("test-data.img");
+    blank_disk(&disk, 128 << 20)?;
     let mut child = qemu(&iso, flags)?
+        .args(data_disk(&disk))
         .args(["-display", "none"])
         .arg("-netdev")
         .arg(format!("user,id=net0,hostfwd=tcp:127.0.0.1:{host_port}-:{USERTEST_ECHO_PORT}"))
@@ -360,6 +369,7 @@ fn test(flags: &Flags) -> Result<()> {
     match status.code() {
         Some(QEMU_SELFTEST_PASS) => {
             net.context("network test")?;
+            check_data_disk(&disk)?;
             println!("selftest passed");
             Ok(())
         }
@@ -368,6 +378,42 @@ fn test(flags: &Flags) -> Result<()> {
 }
 
 const USERTEST_ECHO_PORT: u16 = 7777;
+
+/// A sparse all zero image; the kernel formats it on first boot.
+fn blank_disk(path: &Path, size: u64) -> Result<()> {
+    let f = fs::File::create(path)?;
+    f.set_len(size)?;
+    Ok(())
+}
+
+fn data_disk(path: &Path) -> [String; 4] {
+    [
+        "-drive".into(),
+        format!("file={},if=none,id=data,format=raw", path.display()),
+        "-device".into(),
+        "virtio-blk-pci,drive=data".into(),
+    ]
+}
+
+/// After a selftest run: the image must pass fsck and hold the file usertest left behind.
+/// Uses dosfstools and mtools from the host, skipped with a note when they're missing.
+fn check_data_disk(img: &Path) -> Result<()> {
+    let has = |tool: &str| Command::new(tool).arg("--version").output().is_ok();
+    if !has("fsck.fat") || !has("mtype") {
+        println!("xtask: dosfstools or mtools missing, not checking the data disk from the host");
+        return Ok(());
+    }
+    let fsck = Command::new("fsck.fat").arg("-n").arg(img).output()?;
+    if !fsck.status.success() {
+        bail!("fsck.fat found problems on the data disk:\n{}", String::from_utf8_lossy(&fsck.stdout));
+    }
+    let out = Command::new("mtype").arg("-i").arg(img).arg("::keep/persisted file.txt").output()?;
+    if out.stdout != b"pumpkin-os persisted\n" {
+        bail!("data disk doesn't hold what the guest wrote: {:?}", String::from_utf8_lossy(&out.stdout));
+    }
+    println!("xtask: data disk is clean and kept its contents");
+    Ok(())
+}
 
 /// Connects to the guest's echo server through QEMU's port forward and checks a round trip.
 fn echo_roundtrip(port: u16) -> Result<()> {
@@ -396,35 +442,76 @@ fn smoke(flags: &Flags) -> Result<()> {
     let flags = Flags { pumpkin: true, ..*flags };
     let iso = build_iso(&flags, false)?;
     let host_port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let disk = build_dir().join("smoke-data.img");
+    blank_disk(&disk, 1 << 30)?;
     let mut child = qemu(&iso, &flags)?
+        .args(data_disk(&disk))
         .args(["-display", "none"])
         .arg("-netdev")
         .arg(format!("user,id=net0,hostfwd=tcp:127.0.0.1:{host_port}-:25565"))
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
     let stdout = child.stdout.take().unwrap();
+    let mut console = child.stdin.take().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             println!("{line}");
             if line.contains("Server is now running") {
-                let _ = tx.send(());
+                let _ = tx.send("running");
+            }
+            if line.contains("safe to power off") {
+                let _ = tx.send("stopped");
             }
         }
     });
+    let wait_for = |what: &str, secs| -> Result<()> {
+        loop {
+            match rx.recv_timeout(Duration::from_secs(secs)) {
+                Ok(got) if got == what => return Ok(()),
+                Ok(_) => {}
+                Err(_) => bail!("gave up waiting for the server to be {what}"),
+            }
+        }
+    };
     let result = (|| -> Result<()> {
-        rx.recv_timeout(Duration::from_secs(120)).context("Pumpkin never said it was running")?;
+        wait_for("running", 120)?;
         let status = server_list_ping(host_port)?;
         if !status.contains("\"version\"") {
             bail!("odd status reply: {status}");
         }
         println!("xtask: status reply {status:.120}...");
-        Ok(())
+        // type on the serial console, the same way an admin would stop it
+        console.write_all(b"stop\r")?;
+        console.flush()?;
+        wait_for("stopped", 60)
     })();
     child.kill()?;
     child.wait()?;
     result?;
+    check_world_saved(&disk)?;
     println!("smoke test passed");
+    Ok(())
+}
+
+/// The disk must be clean and hold a saved world after Pumpkin stopped.
+fn check_world_saved(img: &Path) -> Result<()> {
+    let has = |tool: &str| Command::new(tool).arg("--version").output().is_ok();
+    if !has("fsck.fat") || !has("mdir") {
+        println!("xtask: dosfstools or mtools missing, not checking the saved world");
+        return Ok(());
+    }
+    let fsck = Command::new("fsck.fat").arg("-n").arg(img).output()?;
+    if !fsck.status.success() {
+        bail!("fsck.fat found problems after Pumpkin stopped:\n{}", String::from_utf8_lossy(&fsck.stdout));
+    }
+    let dir = Command::new("mdir").args(["-b", "-i"]).arg(img).arg("::world").output()?;
+    let listing = String::from_utf8_lossy(&dir.stdout);
+    if !listing.contains("level.dat") {
+        bail!("no level.dat on the disk after stop, world dir has:\n{listing}");
+    }
+    println!("xtask: world saved to a clean disk");
     Ok(())
 }
 
