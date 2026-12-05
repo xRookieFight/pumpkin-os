@@ -66,6 +66,47 @@ pub fn mprotect(addr: u64, len: u64, prot: u64) -> SysResult {
     Ok(0)
 }
 
+pub fn mremap(old: u64, old_len: u64, new_len: u64, flags: u64, new_addr: u64) -> SysResult {
+    const MREMAP_MAYMOVE: u64 = 1;
+    const MREMAP_FIXED: u64 = 2;
+    if old & 0xfff != 0 || new_len == 0 || flags & !(MREMAP_MAYMOVE | MREMAP_FIXED) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let (old_len, new_len) = (page_up(old_len), page_up(new_len));
+    if new_len >= USER_END {
+        return Err(Errno::ENOMEM);
+    }
+    let p = current_process().ok_or(Errno::ESRCH)?;
+    let mut vm = p.vm.lock();
+    if flags & MREMAP_FIXED != 0 {
+        if flags & MREMAP_MAYMOVE == 0 || new_addr & 0xfff != 0 {
+            return Err(Errno::EINVAL);
+        }
+        vm.unmap(new_addr, new_len);
+        vm.relocate(old, new_addr, old_len.min(new_len)).map_err(|_| Errno::EFAULT)?;
+        vm.unmap(old, old_len);
+        return Ok(new_addr);
+    }
+    if new_len <= old_len {
+        vm.unmap(old + new_len, old_len - new_len);
+        return Ok(old);
+    }
+    // grow in place if the space after it is free, otherwise move
+    if vm.is_free(old + old_len, new_len - old_len) {
+        let prot = vm.prot_at(old).ok_or(Errno::EFAULT)?;
+        vm.map(old + old_len, new_len - old_len, prot);
+        return Ok(old);
+    }
+    if flags & MREMAP_MAYMOVE == 0 {
+        return Err(Errno::ENOMEM);
+    }
+    let to = vm.find_free(new_len).ok_or(Errno::ENOMEM)?;
+    vm.relocate(old, to, old_len).map_err(|_| Errno::EFAULT)?;
+    let prot = vm.prot_at(to).ok_or(Errno::EFAULT)?;
+    vm.map(to + old_len, new_len - old_len, prot);
+    Ok(to)
+}
+
 pub fn madvise(addr: u64, len: u64, advice: u64) -> SysResult {
     const MADV_DONTNEED: u64 = 4;
     const MADV_FREE: u64 = 8;

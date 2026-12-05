@@ -102,6 +102,31 @@ impl AddressSpace {
         }
     }
 
+    /// Moves `len` bytes of mapped memory from `old` to `new` by moving the frames themselves, no
+    /// copying. The old range ends up unmapped. Caller makes sure `new` doesn't overlap `old`.
+    pub fn relocate(&mut self, old: u64, new: u64, len: u64) -> Result<(), Fault> {
+        let len = page_up(len);
+        let prot = self.vma(old).ok_or(Fault)?.prot;
+        if !self.covered(old, old + len) {
+            return Err(Fault);
+        }
+        self.map(new, len, prot);
+        let flags = pte_flags(prot);
+        let mut pt = self.table();
+        for off in (0..len).step_by(PAGE_SIZE as usize) {
+            if let Ok((f, flush)) = pt.unmap(page(old + off)) {
+                flush.flush();
+                unsafe {
+                    pt.map_to_with_table_flags(page(new + off), f, flags, table_flags(), &mut FrameSource)
+                        .map_err(|_| Fault)?
+                        .flush();
+                }
+            }
+        }
+        self.unmap(old, len);
+        Ok(())
+    }
+
     pub fn protect(&mut self, start: u64, len: u64, prot: u32) -> Result<(), Fault> {
         let end = start + page_up(len);
         if !self.covered(start, end) {
@@ -214,6 +239,10 @@ impl AddressSpace {
                 .ignore();
         }
         Ok(())
+    }
+
+    pub fn prot_at(&self, addr: u64) -> Option<u32> {
+        self.vma(addr).map(|v| v.prot)
     }
 
     fn vma(&self, addr: u64) -> Option<Vma> {

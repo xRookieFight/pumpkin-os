@@ -47,6 +47,50 @@ pub fn write(fd: u64, buf: u64, len: u64) -> SysResult {
     Ok(f.file.write(&data, f.nonblock())? as u64)
 }
 
+/// Plain read/write loop through a kernel buffer. Offsets come from the pointers when given,
+/// like pread/pwrite, otherwise from the files' own positions.
+pub fn copy_file_range(fd_in: u64, off_in: u64, fd_out: u64, off_out: u64, len: u64) -> SysResult {
+    let (src, dst) = (file(fd_in)?, file(fd_out)?);
+    if !src.readable() || !dst.writable() {
+        return Err(Errno::EBADF);
+    }
+    let mut pos_in: Option<u64> = if off_in != 0 { Some(uaccess::read(off_in)?) } else { None };
+    let mut pos_out: Option<u64> = if off_out != 0 { Some(uaccess::read(off_out)?) } else { None };
+    let mut buf = vec![0u8; (len as usize).min(CHUNK)];
+    let mut done = 0u64;
+    while done < len {
+        let want = ((len - done) as usize).min(buf.len());
+        let n = match pos_in {
+            Some(p) => src.file.pread(&mut buf[..want], p)?,
+            None => src.file.read(&mut buf[..want], false)?,
+        };
+        if n == 0 {
+            break;
+        }
+        let w = match pos_out {
+            Some(p) => dst.file.pwrite(&buf[..n], p)?,
+            None => dst.file.write(&buf[..n], false)?,
+        };
+        if let Some(p) = &mut pos_in {
+            *p += w as u64;
+        }
+        if let Some(p) = &mut pos_out {
+            *p += w as u64;
+        }
+        done += w as u64;
+        if w < n {
+            break;
+        }
+    }
+    if let Some(p) = pos_in {
+        uaccess::write(off_in, p)?;
+    }
+    if let Some(p) = pos_out {
+        uaccess::write(off_out, p)?;
+    }
+    Ok(done)
+}
+
 pub fn pread(fd: u64, buf: u64, len: u64, off: u64) -> SysResult {
     let f = file(fd)?;
     if !f.readable() {

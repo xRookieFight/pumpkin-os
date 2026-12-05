@@ -54,6 +54,7 @@ pub fn dispatch(frame: &mut TrapFrame) -> i64 {
             task::yield_now();
             Ok(0)
         }
+        25 => mem::mremap(a[0], a[1], a[2], a[3], a[4]),
         28 => mem::madvise(a[0], a[1], a[2]),
         32 => io::dup(a[0]),
         33 => io::dup2(a[0], a[1]),
@@ -143,6 +144,7 @@ pub fn dispatch(frame: &mut TrapFrame) -> i64 {
         316 => fs::renameat2(a[0], a[1], a[2], a[3], a[4]),
         318 => getrandom(a[0], a[1], a[2]),
         // statx: unimplemented on purpose, std and musl fall back to newfstatat quietly
+        326 => io::copy_file_range(a[0], a[1], a[2], a[3], a[4]),
         332 => Err(Errno::ENOSYS),
         441 => epoll::epoll_pwait2(a[0], a[1], a[2], a[3]),
         _ => unimplemented(nr),
