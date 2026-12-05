@@ -201,7 +201,7 @@ struct Slot {
     cloexec: bool,
 }
 
-pub const MAX_FDS: usize = 4096;
+pub const MAX_FDS: usize = 65536;
 
 #[derive(Clone, Default)]
 pub struct FdTable {

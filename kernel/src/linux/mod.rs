@@ -290,7 +290,9 @@ fn prlimit64(_pid: u64, res: u64, new: u64, old: u64) -> SysResult {
     if old != 0 {
         let lim = match res {
             RLIMIT_STACK => [crate::mm::vm::STACK_SIZE, INFINITY],
-            RLIMIT_NOFILE => [1024, 4096],
+            // one program owns the box, so it may as well have the whole table; Pumpkin warns
+            // below a few thousand since every player costs a socket or two
+            RLIMIT_NOFILE => [crate::fs::file::MAX_FDS as u64; 2],
             _ => [INFINITY, INFINITY],
         };
         uaccess::write(old, lim)?;
