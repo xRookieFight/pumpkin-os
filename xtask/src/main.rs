@@ -116,8 +116,10 @@ fn build_iso(flags: &Flags, selftest: bool) -> Result<PathBuf> {
     fs::create_dir_all(&efi)?;
 
     fs::copy(&kernel, boot.join("kernel"))?;
-    fs::write(boot.join("initramfs.cpio"), initramfs(selftest, flags.pumpkin)?)?;
-    let mut cmdline = String::from(if flags.pumpkin { "init=/bin/pumpkin cwd=/data" } else { "" });
+    let desktop = flags.pumpkin && !flags.server && !selftest;
+    fs::write(boot.join("initramfs.cpio"), initramfs(selftest, flags.pumpkin, desktop)?)?;
+    // headless servers run Pumpkin as init; the desktop starts the shell from /sbin/init
+    let mut cmdline = String::from(if flags.pumpkin && flags.server { "init=/bin/pumpkin cwd=/data" } else { "" });
     if !flags.cmdline.is_empty() {
         cmdline = format!("{cmdline} {}", flags.cmdline).trim().to_string();
     }
@@ -164,7 +166,8 @@ timeout: 0
 ";
 
 /// Root filesystem contents. The selftest image boots the usertest program as init.
-fn initramfs(selftest: bool, pumpkin: bool) -> Result<Vec<u8>> {
+/// The desktop image (pumpkin without --server) boots the shell as init, which runs Pumpkin.
+fn initramfs(selftest: bool, pumpkin: bool, desktop: bool) -> Result<Vec<u8>> {
     let mut cpio = Cpio::default();
     cpio.dir("sbin");
     cpio.dir("bin");
@@ -182,6 +185,9 @@ fn initramfs(selftest: bool, pumpkin: bool) -> Result<Vec<u8>> {
         let bin = build_dir().join("bin/pumpkin");
         let data = fs::read(&bin).with_context(|| format!("{} missing, run `cargo xtask pumpkin` first", bin.display()))?;
         cpio.file("bin/pumpkin", &data, 0o755);
+    }
+    if desktop {
+        cpio.file("sbin/init", &fs::read(build_shell()?)?, 0o755);
     }
     Ok(cpio.finish())
 }
@@ -281,6 +287,19 @@ fn build_usertest() -> Result<PathBuf> {
     Ok(root().join("target/x86_64-unknown-linux-musl/release/usertest"))
 }
 
+fn build_shell() -> Result<PathBuf> {
+    sh(cargo().current_dir(root()).args([
+        "build",
+        "-q",
+        "-p",
+        "pumpkin-shell",
+        "--release",
+        "--target",
+        "x86_64-unknown-linux-musl",
+    ]))?;
+    Ok(root().join("target/x86_64-unknown-linux-musl/release/pumpkin-shell"))
+}
+
 /// Clones Limine at the pinned commit and builds its host side `limine` tool.
 fn ensure_limine() -> Result<PathBuf> {
     let dir = build_dir().join("limine");
@@ -336,6 +355,10 @@ fn qemu(iso: &Path, flags: &Flags) -> Result<Command> {
         }));
     if Path::new("/dev/kvm").exists() {
         cmd.args(["-enable-kvm", "-cpu", "host"]);
+    }
+    if !flags.server {
+        // absolute pointer for the shell, no mouse grab needed in the QEMU window
+        cmd.args(["-device", "virtio-tablet-pci"]);
     }
     if flags.uefi {
         if !Path::new(OVMF_CODE).exists() {
@@ -493,7 +516,15 @@ fn smoke(flags: &Flags) -> Result<()> {
     let host_port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
     let disk = build_dir().join("smoke-data.img");
     blank_disk(&disk, 1 << 30)?;
+    let monitor = build_dir().join("smoke-monitor.sock");
+    let qmp = build_dir().join("smoke-qmp.sock");
+    let _ = fs::remove_file(&monitor);
+    let _ = fs::remove_file(&qmp);
     let mut child = qemu(&iso, &flags)?
+        .arg("-monitor")
+        .arg(format!("unix:{},server,nowait", monitor.display()))
+        .arg("-qmp")
+        .arg(format!("unix:{},server,nowait", qmp.display()))
         .args(data_disk(&disk, &flags)?)
         .args(["-display", "none"])
         .arg("-netdev")
@@ -510,7 +541,11 @@ fn smoke(flags: &Flags) -> Result<()> {
             if line.contains("Server is now running") {
                 let _ = tx.send("running");
             }
-            if line.contains("init is gone") {
+            // the reply to `list` typed into the desktop's console page
+            if line.contains("players online") || line.contains("There are ") {
+                let _ = tx.send("listed");
+            }
+            if line.contains("init is gone") || line.contains("pumpkin-shell: powering off") {
                 let _ = tx.send("stopped");
             }
         }
@@ -531,8 +566,26 @@ fn smoke(flags: &Flags) -> Result<()> {
             bail!("odd status reply: {status}");
         }
         println!("xtask: status reply {status:.120}...");
-        // type on the serial console, the same way an admin would stop it
-        console.write_all(b"stop\r")?;
+        if !flags.server {
+            let shot = build_dir().join("smoke-screen.ppm");
+            screendump(&monitor, &shot)?;
+            println!("xtask: desktop screenshot in {}", shot.display());
+            // drive the UI like a person: open the console page, type a command into it
+            let mut q = Qmp::connect(&qmp)?;
+            q.click(60, 133)?;
+            thread::sleep(Duration::from_millis(500));
+            q.click(700, 752)?;
+            for key in ["l", "i", "s", "t", "ret"] {
+                q.key(key)?;
+            }
+            wait_for("listed", 20).context("typing into the console page didn't reach the server")?;
+            let shot = build_dir().join("smoke-console.ppm");
+            screendump(&monitor, &shot)?;
+            println!("xtask: console page screenshot in {}", shot.display());
+        }
+        // type on the serial console, the same way an admin would stop it; the desktop shell
+        // stops the server itself before powering off
+        console.write_all(if flags.server { b"stop\r" } else { b"poweroff\r" })?;
         console.flush()?;
         wait_for("stopped", 60)
     })();
@@ -551,6 +604,86 @@ fn smoke(flags: &Flags) -> Result<()> {
     println!("xtask: guest powered itself off");
     check_world_saved(&disk)?;
     println!("smoke test passed");
+    Ok(())
+}
+
+/// Just enough QMP to poke the guest's tablet and keyboard. The desktop screen is 1280x800 in
+/// QEMU, the tablet speaks 0..=32767 on both axes.
+struct Qmp {
+    out: std::os::unix::net::UnixStream,
+    lines: std::io::Lines<BufReader<std::os::unix::net::UnixStream>>,
+}
+
+impl Qmp {
+    fn connect(path: &Path) -> Result<Self> {
+        let out = std::os::unix::net::UnixStream::connect(path).context("can't reach QMP")?;
+        let lines = BufReader::new(out.try_clone()?).lines();
+        let mut q = Self { out, lines };
+        q.reply()?; // greeting
+        q.send(r#"{"execute":"qmp_capabilities"}"#)?;
+        Ok(q)
+    }
+
+    /// Waits for the answer to the last command, skipping async events.
+    fn reply(&mut self) -> Result<String> {
+        loop {
+            let line = self.lines.next().context("QMP hung up")??;
+            if !line.contains("\"event\"") {
+                if line.contains("\"error\"") {
+                    bail!("QMP said {line}");
+                }
+                return Ok(line);
+            }
+        }
+    }
+
+    fn send(&mut self, cmd: &str) -> Result<()> {
+        writeln!(self.out, "{cmd}")?;
+        self.reply().map(drop)
+    }
+
+    fn events(&mut self, events: &str) -> Result<()> {
+        self.send(&format!(r#"{{"execute":"input-send-event","arguments":{{"events":[{events}]}}}}"#))?;
+        thread::sleep(Duration::from_millis(80));
+        Ok(())
+    }
+
+    fn click(&mut self, x: u32, y: u32) -> Result<()> {
+        let (x, y) = (x * 32767 / 1279, y * 32767 / 799);
+        self.events(&format!(
+            r#"{{"type":"abs","data":{{"axis":"x","value":{x}}}}},{{"type":"abs","data":{{"axis":"y","value":{y}}}}}"#
+        ))?;
+        for down in [true, false] {
+            self.events(&format!(r#"{{"type":"btn","data":{{"down":{down},"button":"left"}}}}"#))?;
+        }
+        Ok(())
+    }
+
+    fn key(&mut self, qcode: &str) -> Result<()> {
+        for down in [true, false] {
+            self.events(&format!(
+                r#"{{"type":"key","data":{{"down":{down},"key":{{"type":"qcode","data":"{qcode}"}}}}}}"#
+            ))?;
+        }
+        Ok(())
+    }
+}
+
+/// Asks QEMU's monitor for a picture of the screen.
+fn screendump(monitor: &Path, out: &Path) -> Result<()> {
+    use std::os::unix::net::UnixStream;
+    let _ = fs::remove_file(out);
+    let mut sock = UnixStream::connect(monitor).context("can't reach the QEMU monitor")?;
+    writeln!(sock, "screendump {}", out.display())?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !out.exists() || fs::metadata(out)?.len() == 0 {
+        if Instant::now() > deadline {
+            bail!("QEMU never wrote the screenshot");
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    // let it finish writing
+    thread::sleep(Duration::from_millis(500));
     Ok(())
 }
 

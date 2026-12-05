@@ -1,0 +1,15 @@
+[package]
+name = "pumpkin-shell"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "The pumpkin-os desktop: runs Pumpkin and shows it on the framebuffer"
+publish = false
+
+[dependencies]
+libc = "0.2"
+# no "std": it drags in fontique and fontconfig for system fonts, and our fonts are baked in
+slint = { version = "1.19", default-features = false, features = ["compat-1-2", "renderer-software", "software-renderer-path", "unsafe-single-threaded", "libm"] }
+
+[build-dependencies]
+slint-build = "1.19"
