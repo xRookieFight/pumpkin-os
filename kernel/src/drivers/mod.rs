@@ -10,6 +10,7 @@ pub mod qemu;
 pub mod serial;
 pub mod tty;
 pub mod virtio;
+pub mod xhci;
 
 /// Spins until `done` says yes or `ms` milliseconds pass. Returns whether it got there. Device
 /// waits are bounded by time rather than a loop count since every register read is a VM exit

@@ -40,6 +40,8 @@ flags:
               console, release kernel (build, run, smoke)
   --nic       network card in QEMU: virtio (default), e1000 or e1000e (run, test, smoke)
   --disk      data disk controller in QEMU: virtio (default), scsi, nvme or sata (run, test, smoke)
+  --input     keyboard and pointer in QEMU: virtio (default, a virtio tablet plus PS/2 keyboard)
+              or usb (an xHCI controller with a USB keyboard and tablet) (run, test, smoke)
   --cmdline   extra kernel arguments baked into the image, e.g. static networking:
               --cmdline \"ip=203.0.113.7/24 gw=203.0.113.1 dns=1.1.1.1\"
 ";
@@ -55,6 +57,8 @@ struct Flags {
     disk: String,
     /// Which network card QEMU emulates.
     nic: String,
+    /// virtio or usb keyboard and pointer.
+    input: String,
 }
 
 fn main() -> Result<()> {
@@ -75,6 +79,7 @@ fn main() -> Result<()> {
             "--cmdline" => flags.cmdline = args.next().context("--cmdline needs a value")?,
             "--nic" => flags.nic = args.next().context("--nic needs virtio, e1000 or e1000e")?,
             "--disk" => flags.disk = args.next().context("--disk needs virtio, scsi, nvme or sata")?,
+            "--input" => flags.input = args.next().context("--input needs virtio or usb")?,
             other => bail!("unknown flag {other}\n\n{HELP}"),
         }
     }
@@ -356,9 +361,18 @@ fn qemu(iso: &Path, flags: &Flags) -> Result<Command> {
     if Path::new("/dev/kvm").exists() {
         cmd.args(["-enable-kvm", "-cpu", "host"]);
     }
-    if !flags.server {
+    match flags.input.as_str() {
         // absolute pointer for the shell, no mouse grab needed in the QEMU window
-        cmd.args(["-device", "virtio-tablet-pci"]);
+        "" | "virtio" if !flags.server => {
+            cmd.args(["-device", "virtio-tablet-pci"]);
+        }
+        "" | "virtio" => {}
+        "usb" => {
+            // no PS/2 controller at all, like a legacy free PC, so the keyboard can only be USB
+            cmd.args(["-M", "q35,i8042=off"]);
+            cmd.args(["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0", "-device", "usb-tablet,bus=xhci.0"]);
+        }
+        other => bail!("unknown input {other}, want virtio or usb"),
     }
     if flags.uefi {
         if !Path::new(OVMF_CODE).exists() {

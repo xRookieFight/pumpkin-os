@@ -44,7 +44,8 @@ extern "C" fn kmain() -> ! {
     net::init(net::Settings::load(&info));
     // hmm, QEMU hands pointer input to whichever mouse the guest enabled last, so turning on the
     // PS/2 one would starve the tablet
-    if !drivers::input::init() {
+    let tablet = drivers::input::init();
+    if !(drivers::xhci::init() || tablet) {
         drivers::kbd::init_mouse();
     }
     // init=/bin/pumpkin cwd=/data runs the server directly, handy before the shell exists

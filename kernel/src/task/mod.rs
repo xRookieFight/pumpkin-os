@@ -484,6 +484,7 @@ pub fn on_tick(from_user: bool) {
         crate::net::poll();
         crate::drivers::tty::poll();
         crate::drivers::input::poll();
+        crate::drivers::xhci::poll();
     }
     let now = apic::monotonic_ns();
     let preempt = {
