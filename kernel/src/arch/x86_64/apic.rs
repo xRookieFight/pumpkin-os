@@ -1,6 +1,6 @@
 //! Local APIC in xAPIC (MMIO) mode, plus its timer as the system tick.
 
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use x86_64::instructions::port::Port;
 use x86_64::registers::model_specific::Msr;
@@ -14,6 +14,8 @@ const IA32_APIC_BASE: u32 = 0x1b;
 const REG_ID: usize = 0x20;
 const REG_EOI: usize = 0xb0;
 const REG_SVR: usize = 0xf0;
+const REG_ICR_LOW: usize = 0x300;
+const REG_ICR_HIGH: usize = 0x310;
 const REG_LVT_TIMER: usize = 0x320;
 const REG_TIMER_INIT: usize = 0x380;
 const REG_TIMER_CURRENT: usize = 0x390;
@@ -26,6 +28,8 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static TICKS: AtomicU64 = AtomicU64::new(0);
 static TSC_PER_MS: AtomicU64 = AtomicU64::new(0);
 static TSC_BOOT: AtomicU64 = AtomicU64::new(0);
+/// LAPIC timer counts per ms, measured once on the BSP; every core's timer runs off the same bus.
+static TIMER_PER_MS: AtomicU32 = AtomicU32::new(0);
 
 pub fn init() {
     let phys = unsafe { Msr::new(IA32_APIC_BASE).read() } & !0xfff;
@@ -37,8 +41,8 @@ pub fn init() {
 
     write(REG_TIMER_DIV, 0x3); // divide by 16
     let per_ms = calibrate();
-    write(REG_LVT_TIMER, VEC_TIMER as u32 | LVT_PERIODIC);
-    write(REG_TIMER_INIT, per_ms * (1000 / HZ) as u32);
+    TIMER_PER_MS.store(per_ms, Ordering::Relaxed);
+    start_timer();
 
     kprintln!(
         "lapic id {} at {phys:#x}, timer {} ticks/ms, {HZ} Hz, tsc {} MHz",
@@ -46,6 +50,27 @@ pub fn init() {
         per_ms,
         TSC_PER_MS.load(Ordering::Relaxed) / 1000
     );
+}
+
+/// LAPIC bring up on an AP. Same physical address on every core, each sees its own.
+pub fn init_ap() {
+    write(REG_SVR, 0x100 | VEC_SPURIOUS as u32);
+    start_timer();
+}
+
+fn start_timer() {
+    write(REG_TIMER_DIV, 0x3); // divide by 16
+    write(REG_LVT_TIMER, VEC_TIMER as u32 | LVT_PERIODIC);
+    write(REG_TIMER_INIT, TIMER_PER_MS.load(Ordering::Relaxed) * (1000 / HZ) as u32);
+}
+
+/// Fixed interrupt to one core by APIC id.
+pub fn send_ipi(apic_id: u32, vector: u8) {
+    while read(REG_ICR_LOW) & 1 << 12 != 0 {
+        core::hint::spin_loop();
+    }
+    write(REG_ICR_HIGH, apic_id << 24);
+    write(REG_ICR_LOW, u32::from(vector));
 }
 
 pub fn eoi() {

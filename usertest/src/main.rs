@@ -222,6 +222,45 @@ fn main() {
         fs::write("/dev/null", b"gone").unwrap();
     });
 
+    check("threads spread over every core", || {
+        let cores = std::thread::available_parallelism().unwrap().get();
+        let cpus = fs::read_to_string("/proc/cpuinfo").unwrap().matches("processor").count();
+        assert_eq!(cores, cpus);
+        let user_ticks = || -> Vec<u64> {
+            let stat = fs::read_to_string("/proc/stat").unwrap();
+            stat.lines()
+                .filter(|l| l.starts_with("cpu") && !l.starts_with("cpu "))
+                .map(|l| l.split_whitespace().nth(1).unwrap().parse().unwrap())
+                .collect()
+        };
+        let before = user_ticks();
+        // busy threads, one per core plus one, so every core gets some ring 3 time
+        let start = Instant::now();
+        let workers: Vec<_> = (0..=cores)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let mut x = 1u64;
+                    while start.elapsed() < Duration::from_millis(400) {
+                        x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
+                    }
+                    x
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        let after = user_ticks();
+        for (cpu, (b, a)) in before.iter().zip(&after).enumerate() {
+            assert!(a > b, "cpu{cpu} never ran user code: {before:?} -> {after:?}");
+        }
+        if cores > 1 {
+            // with real parallelism the cores together get well over the 400 ms of wall time
+            let total: u64 = after.iter().zip(&before).map(|(a, b)| a - b).sum();
+            assert!(total >= 40 * 3 / 2, "only {total} jiffies of user time across {cores} cores");
+        }
+    });
+
     check("pipes between threads", || {
         let (mut r, mut w) = std::io::pipe().unwrap();
         let writer = std::thread::spawn(move || {

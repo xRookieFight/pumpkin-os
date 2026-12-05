@@ -71,6 +71,7 @@ impl AddressSpace {
         self.split_at(start);
         self.split_at(end);
         let doomed: alloc::vec::Vec<u64> = self.vmas.range(start..end).map(|(s, _)| *s).collect();
+        let mut dropped = false;
         for s in doomed {
             let vma = self.vmas.remove(&s).unwrap();
             let mut pt = self.table();
@@ -79,9 +80,14 @@ impl AddressSpace {
                 if let Ok((f, flush)) = pt.unmap(page(addr)) {
                     flush.flush();
                     frame::free(f.start_address().as_u64(), 1);
+                    dropped = true;
                 }
                 addr += PAGE_SIZE;
             }
+        }
+        // mmap over fresh space comes through here too, only pay for the IPIs when it matters
+        if dropped {
+            crate::arch::smp::tlb_shootdown();
         }
     }
 
@@ -91,14 +97,19 @@ impl AddressSpace {
         let end = start + page_up(len);
         let mut pt = self.table();
         let mut addr = start;
+        let mut dropped = false;
         while addr < end {
             if self.vma(addr).is_some()
                 && let Ok((f, flush)) = pt.unmap(page(addr))
             {
                 flush.flush();
                 frame::free(f.start_address().as_u64(), 1);
+                dropped = true;
             }
             addr += PAGE_SIZE;
+        }
+        if dropped {
+            crate::arch::smp::tlb_shootdown();
         }
     }
 
@@ -153,6 +164,7 @@ impl AddressSpace {
                 addr += PAGE_SIZE;
             }
         }
+        crate::arch::smp::tlb_shootdown();
         Ok(())
     }
 

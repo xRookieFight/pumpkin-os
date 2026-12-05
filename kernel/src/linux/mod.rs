@@ -272,8 +272,9 @@ fn sched_getaffinity(_pid: u64, size: u64, mask: u64) -> SysResult {
     if size < 8 {
         return Err(Errno::EINVAL);
     }
-    // one CPU until SMP lands
-    uaccess::write(mask, 1u64)?;
+    let n = crate::arch::smp::cpu_count();
+    let bits = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
+    uaccess::write(mask, bits)?;
     Ok(8)
 }
 

@@ -1,7 +1,8 @@
 //! Processes, threads and a round robin scheduler.
 //!
 //! The kernel is not preemptible: kernel code always runs with interrupts off, and only user code
-//! (or the idle loop) gets interrupted by the timer. That keeps locking trivial on one CPU.
+//! (or the idle loop) gets interrupted by the timer. On top of that kernel code runs under the
+//! big lock in arch::smp, so only one CPU is ever in here. That keeps locking trivial.
 //! Threads that need to wait inside a syscall call `block_current`, which switches away.
 
 mod elf;
@@ -19,7 +20,8 @@ use x86_64::registers::model_specific::FsBase;
 use x86_64::VirtAddr;
 
 use crate::arch::context::{FpuState, context_switch};
-use crate::arch::{apic, percpu};
+use crate::arch::percpu::{self, MAX_CPUS};
+use crate::arch::{apic, smp};
 use crate::fs::file::FdTable;
 use crate::linux::signal::SignalState;
 use crate::mm::frame;
@@ -95,7 +97,7 @@ pub struct Thread {
     ctx: UnsafeCell<Context>,
 }
 
-// hmm, ctx is only touched by the scheduler with interrupts off on the one CPU we run on
+// hmm, ctx is only touched by the scheduler, under the kernel lock with interrupts off
 unsafe impl Sync for Thread {}
 unsafe impl Send for Thread {}
 
@@ -150,8 +152,9 @@ impl Thread {
 
 struct Scheduler {
     ready: VecDeque<Arc<Thread>>,
-    current: Option<Arc<Thread>>,
-    idle: Option<Arc<Thread>>,
+    /// Per CPU, indexed by percpu::id().
+    current: [Option<Arc<Thread>>; MAX_CPUS],
+    idle: [Option<Arc<Thread>>; MAX_CPUS],
     /// Threads that finished but whose stack may still be in use until we've switched off it.
     dead: Vec<Arc<Thread>>,
     /// (deadline in monotonic ns, thread, which wait of it)
@@ -160,8 +163,8 @@ struct Scheduler {
 
 static SCHED: Mutex<Scheduler> = Mutex::new(Scheduler {
     ready: VecDeque::new(),
-    current: None,
-    idle: None,
+    current: [const { None }; MAX_CPUS],
+    idle: [const { None }; MAX_CPUS],
     dead: Vec::new(),
     sleepers: Vec::new(),
 });
@@ -172,8 +175,19 @@ fn alloc_id() -> u32 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Turns the boot context into the idle thread. From here on there's always a current thread.
+/// Turns the boot context into the BSP's idle thread. From here on there's always a current
+/// thread, and the BSP holds the kernel lock whenever it isn't idling or in ring 3.
 pub fn init() {
+    smp::lock();
+    adopt_as_idle();
+}
+
+/// Same for an AP that just came up, already holding the kernel lock.
+pub fn init_ap() {
+    adopt_as_idle();
+}
+
+fn adopt_as_idle() {
     let idle = Arc::new(Thread {
         tid: 0,
         process: None,
@@ -184,9 +198,10 @@ pub fn init() {
         woke_by_timeout: AtomicBool::new(false),
         ctx: UnsafeCell::new(Context { rsp: 0, fs_base: 0, fpu: FpuState::new() }),
     });
+    let cpu = percpu::id();
     let mut s = SCHED.lock();
-    s.idle = Some(idle.clone());
-    s.current = Some(idle);
+    s.idle[cpu] = Some(idle.clone());
+    s.current[cpu] = Some(idle);
 }
 
 /// The boot thread ends up here and only runs when nothing else can.
@@ -198,16 +213,25 @@ pub fn idle_loop() -> ! {
 }
 
 pub fn current() -> Arc<Thread> {
-    SCHED.lock().current.clone().expect("no current thread")
+    SCHED.lock().current[percpu::id()].clone().expect("no current thread")
 }
 
 pub fn current_process() -> Option<Arc<Process>> {
-    SCHED.lock().current.as_ref()?.process.clone()
+    SCHED.lock().current[percpu::id()].as_ref()?.process.clone()
+}
+
+/// Every way in from ring 3 comes through here once it holds the kernel lock. A thread whose
+/// process called exit_group while it was out running on another core dies here.
+pub fn on_kernel_entry() {
+    let exiting = current_process().is_some_and(|p| p.exiting.load(Ordering::Relaxed));
+    if exiting {
+        exit_current(0);
+    }
 }
 
 /// Creates a user thread that will enter ring 3 with exactly `frame` in its registers.
 pub fn new_user_thread(process: Arc<Process>, frame: &crate::arch::trap::TrapFrame, fs_base: u64) -> Arc<Thread> {
-    use crate::arch::context::{SWITCH_SLOTS, trap_return};
+    use crate::arch::context::{SWITCH_SLOTS, fresh_thread_start};
     use crate::arch::trap::TrapFrame;
 
     let kstack = KernelStack::new();
@@ -217,7 +241,7 @@ pub fn new_user_thread(process: Arc<Process>, frame: &crate::arch::trap::TrapFra
     let rsp = ret_at - (SWITCH_SLOTS as u64) * 8;
     unsafe {
         core::ptr::copy_nonoverlapping(frame, frame_at as *mut TrapFrame, 1);
-        (ret_at as *mut u64).write(trap_return as *const () as u64);
+        (ret_at as *mut u64).write(fresh_thread_start as *const () as u64);
         core::ptr::write_bytes(rsp as *mut u64, 0, SWITCH_SLOTS);
     }
 
@@ -337,10 +361,30 @@ pub fn yield_now() {
     schedule();
 }
 
+/// Timer ticks each CPU spent in ring 3 and in the idle loop, for /proc/stat.
+static USER_TICKS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static IDLE_TICKS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// (user, system, idle) timer ticks for one CPU.
+pub fn cpu_ticks(cpu: usize) -> (u64, u64, u64) {
+    let user = USER_TICKS[cpu].load(Ordering::Relaxed);
+    let idle = IDLE_TICKS[cpu].load(Ordering::Relaxed);
+    let total = apic::monotonic_ns() / (1_000_000_000 / apic::HZ);
+    (user, total.saturating_sub(user + idle), idle)
+}
+
 /// Timer hook. Wakes sleepers and, if we interrupted user code or idle, rotates the run queue.
 pub fn on_tick(from_user: bool) {
-    let on_idle = SCHED.lock().current.as_ref().is_some_and(|c| c.tid == 0);
-    if from_user || on_idle {
+    let cpu = percpu::id();
+    let on_idle = SCHED.lock().current[cpu].as_ref().is_some_and(|c| c.tid == 0);
+    if from_user {
+        USER_TICKS[cpu].fetch_add(1, Ordering::Relaxed);
+    } else if on_idle {
+        IDLE_TICKS[cpu].fetch_add(1, Ordering::Relaxed);
+    }
+    // devices are polled from the BSP's tick only, every core doing it would just queue up on
+    // the kernel lock
+    if cpu == 0 && (from_user || on_idle) {
         // nothing in the kernel is mid flight here, so this is the spot for deferred work
         crate::net::poll();
         crate::drivers::tty::poll();
@@ -357,7 +401,7 @@ pub fn on_tick(from_user: bool) {
                 i += 1;
             }
         }
-        let on_idle = s.current.as_ref().is_some_and(|c| c.tid == 0);
+        let on_idle = s.current[cpu].as_ref().is_some_and(|c| c.tid == 0);
         (from_user || on_idle) && !s.ready.is_empty()
     };
     if preempt {
@@ -368,8 +412,9 @@ pub fn on_tick(from_user: bool) {
 /// Picks the next thread and switches to it. Interrupts must be off.
 pub fn schedule() {
     let (prev, next) = {
+        let cpu = percpu::id();
         let mut s = SCHED.lock();
-        let prev = s.current.take().expect("schedule without a current thread");
+        let prev = s.current[cpu].take().expect("schedule without a current thread");
         // anything dead that isn't us can go now, its stack is no longer in use
         s.dead.retain(|t| Arc::ptr_eq(t, &prev));
 
@@ -384,9 +429,9 @@ pub fn schedule() {
             State::Ready | State::Blocked => {}
         }
 
-        let next = s.ready.pop_front().unwrap_or_else(|| s.idle.clone().unwrap());
+        let next = s.ready.pop_front().unwrap_or_else(|| s.idle[cpu].clone().unwrap());
         next.set_state(State::Running);
-        s.current = Some(next.clone());
+        s.current[cpu] = Some(next.clone());
         (prev, next)
     };
 
@@ -442,17 +487,18 @@ pub fn exit_group(code: i32) -> ! {
     if let Some(p) = current_process() {
         p.exit_code.store(code, Ordering::Relaxed);
         p.exiting.store(true, Ordering::Relaxed);
-        // one CPU and we're running, so every sibling is either queued or asleep somewhere. Take
-        // them all off the scheduler now; whatever their kernel stacks still reference leaks,
-        // the process is going away regardless. Reaping happens after SCHED is released since
-        // the last reap closes files, and closing a socket wakes waiters.
+        // we hold the kernel lock, so every sibling is queued, asleep somewhere, or out in ring 3
+        // on another core. The ones off core come back in through on_kernel_entry within a tick
+        // and die there. The rest come off the scheduler now; whatever their kernel stacks still
+        // reference leaks, the process is going away regardless. Reaping happens after SCHED is
+        // released since the last reap closes files, and closing a socket wakes waiters.
         let me = current();
         let siblings: Vec<Arc<Thread>> = p
             .threads
             .lock()
             .iter()
             .filter_map(Weak::upgrade)
-            .filter(|t| !Arc::ptr_eq(t, &me) && t.state() != State::Dead)
+            .filter(|t| !Arc::ptr_eq(t, &me) && matches!(t.state(), State::Ready | State::Blocked))
             .collect();
         {
             let mut s = SCHED.lock();

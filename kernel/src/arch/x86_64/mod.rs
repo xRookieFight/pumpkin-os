@@ -4,6 +4,7 @@ mod gdt;
 mod idt;
 pub mod percpu;
 mod pic;
+pub mod smp;
 mod syscall;
 pub mod trap;
 
@@ -11,9 +12,9 @@ use ::x86_64::instructions::{hlt, interrupts};
 
 /// CPU tables. Needs nothing but the kernel image, so it runs before memory is set up.
 pub fn init_early() {
-    gdt::init();
+    percpu::init(0);
+    gdt::init(0);
     idt::init();
-    percpu::init();
     syscall::init();
     context::init_fpu();
 }
@@ -29,10 +30,13 @@ pub fn halt() {
 }
 
 /// Waits for the next interrupt with interrupts on, then turns them back off. The idle loop
-/// uses this since the rest of the kernel runs with interrupts disabled.
+/// uses this since the rest of the kernel runs with interrupts disabled. The kernel lock is let
+/// go for the wait so the other cores can get in.
 pub fn idle_wait() {
+    smp::unlock();
     interrupts::enable_and_hlt();
     interrupts::disable();
+    smp::lock();
 }
 
 pub fn disable_interrupts() {

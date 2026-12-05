@@ -7,7 +7,7 @@ use limine::file::File;
 use limine::memory_map::Entry;
 use limine::request::{
     BootloaderInfoRequest, DateAtBootRequest, ExecutableCmdlineRequest, FramebufferRequest,
-    HhdmRequest, MemoryMapRequest, ModuleRequest, RequestsEndMarker, RequestsStartMarker,
+    HhdmRequest, MemoryMapRequest, ModuleRequest, MpRequest, RequestsEndMarker, RequestsStartMarker,
     RsdpRequest, StackSizeRequest,
 };
 
@@ -50,6 +50,15 @@ static CMDLINE: ExecutableCmdlineRequest = ExecutableCmdlineRequest::new();
 #[used]
 #[unsafe(link_section = ".limine_requests")]
 static RSDP: RsdpRequest = RsdpRequest::new();
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static MP: MpRequest = MpRequest::new();
+
+/// The other cores, parked by Limine until we hand each one an entry point.
+pub fn mp() -> Option<&'static limine::response::MpResponse> {
+    MP.get_response()
+}
 
 #[used]
 #[unsafe(link_section = ".limine_requests_start")]

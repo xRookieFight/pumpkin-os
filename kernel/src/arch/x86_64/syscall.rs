@@ -76,5 +76,8 @@ pub fn init() {
 
 #[unsafe(no_mangle)]
 extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
+    super::smp::lock();
+    crate::task::on_kernel_entry();
     frame.rax = crate::linux::dispatch(frame) as u64;
+    super::smp::unlock();
 }

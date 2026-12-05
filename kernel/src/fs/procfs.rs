@@ -100,16 +100,28 @@ fn meminfo() -> String {
 fn cpuinfo() -> String {
     let brand = cpu_brand();
     let mhz = crate::arch::apic::tsc_mhz();
-    format!(
-        "processor\t: 0\nvendor_id\t: {}\nmodel name\t: {brand}\ncpu MHz\t\t: {mhz}.000\ncpu cores\t: 1\n\n",
-        cpu_vendor()
-    )
+    let vendor = cpu_vendor();
+    let n = crate::arch::smp::cpu_count();
+    (0..n)
+        .map(|i| {
+            format!(
+                "processor\t: {i}\nvendor_id\t: {vendor}\nmodel name\t: {brand}\ncpu MHz\t\t: {mhz}.000\ncpu cores\t: {n}\n\n"
+            )
+        })
+        .collect()
 }
 
 fn stat() -> String {
-    // jiffies at USER_HZ = 100; we don't account per state, call it all idle except a token
-    let ticks = crate::arch::apic::monotonic_ns() / 10_000_000;
-    format!("cpu  0 0 0 {ticks} 0 0 0 0 0 0\ncpu0 0 0 0 {ticks} 0 0 0 0 0 0\nbtime {}\n", boot_unix())
+    // jiffies at USER_HZ = 100, the timer runs at 1000
+    let scale = crate::arch::apic::HZ / 100;
+    let n = crate::arch::smp::cpu_count();
+    let per_cpu: Vec<(u64, u64, u64)> = (0..n).map(crate::task::cpu_ticks).collect();
+    let (u, s, i) = per_cpu.iter().fold((0, 0, 0), |a, c| (a.0 + c.0, a.1 + c.1, a.2 + c.2));
+    let mut out = format!("cpu  {} 0 {} {} 0 0 0 0 0 0\n", u / scale, s / scale, i / scale);
+    for (cpu, (u, s, i)) in per_cpu.iter().enumerate() {
+        out += &format!("cpu{cpu} {} 0 {} {} 0 0 0 0 0 0\n", u / scale, s / scale, i / scale);
+    }
+    out + &format!("btime {}\n", boot_unix())
 }
 
 fn uptime() -> String {

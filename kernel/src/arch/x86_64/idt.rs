@@ -48,6 +48,11 @@ pub fn init() {
         e.ist = if vec == VEC_DOUBLE_FAULT { DOUBLE_FAULT_IST as u8 + 1 } else { 0 };
     }
 
+    load();
+}
+
+/// Points this CPU at the shared table. APs call it on the way up.
+pub fn load() {
     let ptr = DescriptorTablePointer {
         limit: (core::mem::size_of::<Idt>() - 1) as u16,
         base: VirtAddr::from_ptr(&raw const IDT),

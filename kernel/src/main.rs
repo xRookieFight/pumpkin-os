@@ -54,6 +54,7 @@ extern "C" fn kmain() -> ! {
         Err(e) => kprintln!("can't start {init}: {e}"),
     }
 
+    arch::smp::start_aps();
     task::idle_loop();
 }
 

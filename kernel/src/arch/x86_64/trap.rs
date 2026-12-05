@@ -12,6 +12,7 @@ pub const VEC_BREAKPOINT: usize = 3;
 pub const VEC_DOUBLE_FAULT: usize = 8;
 pub const VEC_PAGE_FAULT: usize = 14;
 pub const VEC_TIMER: usize = 32;
+pub const VEC_TLB: usize = 0xfd;
 pub const VEC_SPURIOUS: usize = 0xff;
 
 #[derive(Clone, Copy, Debug)]
@@ -125,6 +126,21 @@ trap_return:
 
 #[unsafe(no_mangle)]
 extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
+    // shootdowns get answered without the kernel lock: the CPU asking for one holds it
+    if frame.vector as usize == VEC_TLB {
+        super::smp::tlb_ack();
+        super::apic::eoi();
+        return;
+    }
+    super::smp::lock();
+    if frame.from_user() {
+        crate::task::on_kernel_entry();
+    }
+    handle(frame);
+    super::smp::unlock();
+}
+
+fn handle(frame: &mut TrapFrame) {
     match frame.vector as usize {
         VEC_TIMER => {
             super::apic::on_timer();

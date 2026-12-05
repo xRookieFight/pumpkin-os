@@ -8,8 +8,9 @@ unsafe extern "C" {
     /// Saves callee saved registers on the current stack, stores rsp into `*old`, loads `new`
     /// and pops the other thread's registers. Returns when someone switches back to us.
     pub fn context_switch(old: *mut u64, new: u64);
-    /// Where a fresh thread's first switch "returns" to: straight into the trap exit path.
-    pub fn trap_return();
+    /// Where a fresh thread's first switch "returns" to: drops the kernel lock the switch
+    /// handed it, then takes the trap exit path into ring 3.
+    pub fn fresh_thread_start();
 }
 
 global_asm!(
@@ -32,6 +33,12 @@ context_switch:
     popq %rbx
     popq %rbp
     ret
+
+    .global fresh_thread_start
+fresh_thread_start:
+    // rsp sits on the TrapFrame here, which is 16 aligned, so the call is ABI happy
+    call kernel_unlock
+    jmp trap_return
 "#,
     options(att_syntax)
 );
@@ -46,7 +53,14 @@ pub struct FpuState([u8; 512]);
 
 static mut DEFAULT_FPU: FpuState = FpuState([0; 512]);
 
+/// Turns on SSE for this CPU and snapshots the clean FPU state new threads start from.
 pub fn init_fpu() {
+    setup_fpu();
+    unsafe { asm!("fxsave64 [{}]", in(reg) &raw mut DEFAULT_FPU) };
+}
+
+/// The per CPU half of init_fpu, for APs; the default state was captured by the BSP.
+pub fn setup_fpu() {
     unsafe {
         Cr0::update(|f| {
             f.remove(Cr0Flags::EMULATE_COPROCESSOR | Cr0Flags::TASK_SWITCHED);
@@ -59,7 +73,6 @@ pub fn init_fpu() {
         // mxcsr default: all exceptions masked
         let mxcsr: u32 = 0x1f80;
         asm!("ldmxcsr [{}]", in(reg) &mxcsr);
-        asm!("fxsave64 [{}]", in(reg) &raw mut DEFAULT_FPU);
     }
 }
 
