@@ -1,0 +1,21 @@
+[package]
+name = "kernel"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kernel"
+test = false
+bench = false
+
+[features]
+# Runs the boot self checks and exits QEMU through isa-debug-exit.
+selftest = []
+
+[dependencies]
+limine = "0.5"
+x86_64 = { version = "0.15", default-features = false, features = ["instructions"] }
+spin = { version = "0.10", default-features = false, features = ["spin_mutex", "once"] }
+linked_list_allocator = "0.10"
+noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = ["regular", "size_16", "unicode-basic-latin", "unicode-specials"] }
