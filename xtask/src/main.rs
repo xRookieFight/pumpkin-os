@@ -141,6 +141,10 @@ fn initramfs(selftest: bool, pumpkin: bool) -> Result<Vec<u8>> {
     cpio.dir("etc");
     cpio.file("etc/hostname", b"pumpkin-os\n", 0o644);
     cpio.file("etc/os-release", OS_RELEASE.as_bytes(), 0o644);
+    // Pumpkin's HTTPS client (Mojang session check on login) panics without a CA store
+    cpio.dir("etc/ssl");
+    cpio.dir("etc/ssl/certs");
+    cpio.file("etc/ssl/certs/ca-certificates.crt", &host_ca_bundle()?, 0o644);
     if selftest {
         cpio.file("sbin/init", &fs::read(build_usertest()?)?, 0o755);
     }
@@ -150,6 +154,20 @@ fn initramfs(selftest: bool, pumpkin: bool) -> Result<Vec<u8>> {
         cpio.file("bin/pumpkin", &data, 0o755);
     }
     Ok(cpio.finish())
+}
+
+/// The host's CA bundle, wherever this distro keeps it.
+fn host_ca_bundle() -> Result<Vec<u8>> {
+    const PLACES: [&str; 4] = [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/cert.pem",
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    ];
+    PLACES
+        .iter()
+        .find_map(|p| fs::read(p).ok())
+        .context("no CA certificate bundle found on the host, install ca-certificates")
 }
 
 const OS_RELEASE: &str = concat!(
